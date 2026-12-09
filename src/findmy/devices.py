@@ -40,6 +40,7 @@ _session_files = RamMirror(
 )
 
 _api: PyiCloudService | None = None
+_disk_session_when_2fa_demanded: dict[str, float] | None = None
 
 
 def _authenticate() -> PyiCloudService:
@@ -89,10 +90,27 @@ def _get_api() -> PyiCloudService:
     fresh `requests.Session`, and the first touch of `api.devices` starts a
     background refresh thread that holds a reference back to the whole session
     graph, so each discarded session stayed reachable forever.
+
+    Every password login that Apple answers with a 2FA demand pushes an
+    "Apple Account sign-in requested" prompt to all of the account's devices.
+    So after one, no further login is attempted until the session files on disk
+    change, which is what a console login does.
     """
-    global _api
+    global _api, _disk_session_when_2fa_demanded
     if _api is None:
-        _api = _authenticate()
+        if _disk_session_when_2fa_demanded is not None:
+            if _session_files.disk_snapshot() == _disk_session_when_2fa_demanded:
+                raise InteractiveAuthRequiredError(
+                    "Apple requires a 2FA code. Not retrying until `uv run mycloud devices` "
+                    "is run at the console."
+                )
+            _session_files.reload()
+            _disk_session_when_2fa_demanded = None
+        try:
+            _api = _authenticate()
+        except InteractiveAuthRequiredError:
+            _disk_session_when_2fa_demanded = _session_files.disk_snapshot()
+            raise
     return _api
 
 

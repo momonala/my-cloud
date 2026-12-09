@@ -84,6 +84,21 @@ class RamMirror:
                 self._seeded = True
         return self.dir
 
+    def disk_snapshot(self) -> dict[str, float]:
+        """Modification time of each matching disk file, to tell when someone else rewrites them."""
+        return {path.name: path.stat().st_mtime for path in self._files(self.disk_dir)}
+
+    def reload(self) -> None:
+        """Replace the RAM copies with the disk files, e.g. after a console login wrote fresh ones."""
+        with self._lock:
+            if not self.in_ram:
+                return
+            for ram_file in self._files(self.dir):
+                ram_file.unlink()
+            for disk_file in self._files(self.disk_dir):
+                shutil.copy2(disk_file, self.dir / disk_file.name)
+                self._disk_mtimes[disk_file.name] = disk_file.stat().st_mtime
+
     def flush(self) -> None:
         """Write RAM files back to disk where they differ (or are missing, with `overwrite=False`).
 
