@@ -218,7 +218,7 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
     // Default zoom control sits top-left, right under the sidebar.
     map = L.map("map", { center, zoom: DEFAULT_ZOOM, zoomControl: false });
     L.control.zoom({ position: "bottomright" }).addTo(map);
-    applyMapStyle(loadMapStyleKey());
+    applyMapStyle(DEFAULT_MAP_STYLE_KEY);
     trackLayerGroup = L.layerGroup().addTo(map);
     // Clicking the map (not a marker) dismisses the default-shown current-
     // position tooltips; they come back on the next render (poll refresh or
@@ -318,12 +318,9 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
     updateMapStyleDialog();
   }
 
-  const MAP_STYLE_KEY = "mapStyle";
+  const DEFAULT_MAP_STYLE_KEY = "google-roadmap";
   let activeTileLayer = null;
-
-  function loadMapStyleKey() {
-    return localStorage.getItem(MAP_STYLE_KEY) || "voyager";
-  }
+  let activeMapStyleKey = null;
 
   function applyMapStyle(key) {
     const style = MAP_STYLES.find((candidate) => candidate.key === key) || MAP_STYLES[0];
@@ -334,7 +331,7 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
       subdomains: "abcd",
       maxZoom: 20,
     }).addTo(map);
-    localStorage.setItem(MAP_STYLE_KEY, style.key);
+    activeMapStyleKey = style.key;
   }
 
   let mapStyleDialog = null;
@@ -385,7 +382,7 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
 
   function updateMapStyleDialog() {
     const select = mapStyleDialog?.querySelector(".dialog-select");
-    if (select) select.value = loadMapStyleKey();
+    if (select && activeMapStyleKey) select.value = activeMapStyleKey;
   }
 
   function openMapStyleDialog(triggerElement) {
