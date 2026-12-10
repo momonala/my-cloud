@@ -8,12 +8,22 @@ import requests
 
 from src.findmy.telegram import TELEGRAM_MAX_MESSAGE_LENGTH
 from src.findmy.telegram import TelegramSendError
+from src.findmy.telegram import send_enter_alert
+from src.findmy.telegram import send_exit_alert
 from src.findmy.telegram import send_movement_alert
 from src.findmy.telegram import send_telegram_message
 
 
 def _alert(**overrides) -> dict:
-    base = {"id": 1, "device_name": "Steve's *Keys*", "threshold_m": 100.0, "device_icon": None}
+    base = {
+        "id": 1,
+        "device_name": "Steve's *Keys*",
+        "threshold_m": 100.0,
+        "device_icon": None,
+        "anchor_lat": None,
+        "anchor_lon": None,
+        "anchor_name": None,
+    }
     base.update(overrides)
     return base
 
@@ -98,3 +108,19 @@ def test_send_movement_alert_escapes_underscores_outside_the_bold_name(mock_send
 def test_send_movement_alert_prefixes_the_devices_own_icon(mock_send):
     send_movement_alert(_alert(device_icon="🚲"), 250.4)
     assert mock_send.call_args.args[0].startswith("🚲 ")
+
+
+@pytest.mark.parametrize(
+    ("anchor", "expected_ending"),
+    [
+        ({}, "radius around home"),
+        ({"anchor_lat": 52.5, "anchor_lon": 13.4}, "radius around a saved point"),
+        ({"anchor_lat": 52.5, "anchor_lon": 13.4, "anchor_name": "Work"}, "radius around *Work*"),
+    ],
+    ids=["home", "unnamed-saved-point", "named-saved-point"],
+)
+@pytest.mark.parametrize("send", [send_enter_alert, send_exit_alert], ids=["enter", "exit"])
+@patch("src.findmy.telegram.send_telegram_message")
+def test_radius_alerts_name_the_point_they_measure_from(mock_send, send, anchor, expected_ending):
+    send(_alert(device_name="Ema", **anchor))
+    assert mock_send.call_args.args[0].endswith(expected_ending)

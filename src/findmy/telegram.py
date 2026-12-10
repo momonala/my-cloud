@@ -75,13 +75,23 @@ def send_movement_alert(alert: sqlite3.Row, moved_m: float) -> None:
 def send_enter_alert(alert: sqlite3.Row) -> None:
     """Format and send an enter-radius-alert notification."""
     send_telegram_message(
-        f"{_alert_prefix(alert)} entered the {alert['threshold_m']:.0f}m radius around home"
+        f"{_alert_prefix(alert)} entered the {alert['threshold_m']:.0f}m radius around {_anchor_label(alert)}"
     )
 
 
 def send_exit_alert(alert: sqlite3.Row) -> None:
     """Format and send a leave-radius-alert notification."""
-    send_telegram_message(f"{_alert_prefix(alert)} left the {alert['threshold_m']:.0f}m radius around home")
+    send_telegram_message(
+        f"{_alert_prefix(alert)} left the {alert['threshold_m']:.0f}m radius around {_anchor_label(alert)}"
+    )
+
+
+def _anchor_label(alert: sqlite3.Row) -> str:
+    if alert["anchor_lat"] is None:
+        return "home"
+    if alert["anchor_name"]:
+        return _bold(alert["anchor_name"])
+    return "a saved point"
 
 
 def _fit_telegram_length(text: str) -> str:

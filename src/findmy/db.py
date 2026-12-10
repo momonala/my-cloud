@@ -212,7 +212,7 @@ _ALERT_WITH_DEVICE = """
 SELECT a.id, a.device_id, d.name AS device_name, di.emoji AS device_icon,
        a.alert_type, a.threshold_m, a.created_at, a.is_active,
        (SELECT MAX(triggered_at) FROM alert_events WHERE alert_id = a.id) AS triggered_at,
-       a.anchor_lat, a.anchor_lon
+       a.anchor_lat, a.anchor_lon, a.anchor_name
 FROM alerts a
 JOIN devices d ON d.id = a.device_id
 LEFT JOIN device_icons di ON di.device_id = a.device_id
@@ -227,12 +227,13 @@ def create_alert(
     *,
     anchor_lat: float | None = None,
     anchor_lon: float | None = None,
+    anchor_name: str | None = None,
 ) -> int | None:
     """Create an alert for `device_id`, returning its id, or None if unknown.
 
     `anchor_lat`/`anchor_lon` only matter for `enter`/`exit` alerts: NULL (the
     default) means "measured from home", a value means "measured from this
-    fixed point" (see src/web/app.py's `anchor: 'current'`, which snapshots the
+    fixed point" (see src/web/findmy/api.py's `Anchor.CURRENT`, which snapshots the
     device's location at creation time rather than tracking it live).
     """
     if not device_exists(conn, device_id):
@@ -242,10 +243,11 @@ def create_alert(
     with conn:
         cursor = conn.execute(
             """
-            INSERT INTO alerts (device_id, alert_type, threshold_m, created_at, anchor_lat, anchor_lon)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO alerts
+                (device_id, alert_type, threshold_m, created_at, anchor_lat, anchor_lon, anchor_name)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (device_id, alert_type, threshold_m, now, anchor_lat, anchor_lon),
+            (device_id, alert_type, threshold_m, now, anchor_lat, anchor_lon, anchor_name),
         )
     return cast("int", cursor.lastrowid)
 
@@ -258,16 +260,20 @@ def update_alert(
     *,
     anchor_lat: float | None = None,
     anchor_lon: float | None = None,
+    anchor_name: str | None = None,
 ) -> bool:
-    """Update an existing alert's type/threshold/anchor. Returns False if `alert_id` is unknown.
+    """Update an existing alert's type/threshold/anchor/anchor name. Returns False if `alert_id` is unknown.
 
     `device_id` isn't editable here -- an alert's device is fixed at
-    creation (see src/web/app.py's `_parse_alert_update_payload`).
+    creation (see src/web/findmy/schemas.py's `parse_alert_update_payload`).
     """
     with conn:
         cursor = conn.execute(
-            "UPDATE alerts SET alert_type = ?, threshold_m = ?, anchor_lat = ?, anchor_lon = ? WHERE id = ?",
-            (alert_type, threshold_m, anchor_lat, anchor_lon, alert_id),
+            """
+            UPDATE alerts SET alert_type = ?, threshold_m = ?, anchor_lat = ?, anchor_lon = ?, anchor_name = ?
+            WHERE id = ?
+            """,
+            (alert_type, threshold_m, anchor_lat, anchor_lon, anchor_name, alert_id),
         )
     return cursor.rowcount > 0
 

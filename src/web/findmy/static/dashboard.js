@@ -60,6 +60,8 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
   const ALERT_RECENT_MS = 10 * 60 * 1000;
   // Mirrors MAX_ICON_LENGTH in src/web/findmy/schemas.py, which rejects anything longer.
   const ICON_MAX_LENGTH = 16;
+  // Mirrors MAX_ANCHOR_NAME_LENGTH in src/web/findmy/schemas.py.
+  const ANCHOR_NAME_MAX_LENGTH = 40;
   // How close two clicks on the same alert row must be to count as a double-click.
   const ALERT_DOUBLE_CLICK_MS = 400;
   const DEFAULT_ALERT_THRESHOLD_M = 100;
@@ -870,6 +872,16 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
   const ALERT_TYPE_LABELS = { movement: "Moves more than", enter: "Enters within", exit: "Leaves beyond" };
   const RADIUS_ALERT_TYPES = new Set(["enter", "exit"]);
 
+  function anchorLabel(alert) {
+    if (alert.anchor_lat == null) return "home";
+    return alert.anchor_name || "saved point";
+  }
+
+  function alertRuleText(alert) {
+    const rule = `${ALERT_TYPE_LABELS[alert.alert_type]} ${Math.round(alert.threshold_m)} m`;
+    return RADIUS_ALERT_TYPES.has(alert.alert_type) ? `${rule} of ${anchorLabel(alert)}` : rule;
+  }
+
   // `is_active` always means "currently inside the anchor radius" (see
   // src/alerts.py). That's the alarm condition for `enter` alerts, but for
   // `exit` alerts the alarm condition is the opposite -- currently *outside*.
@@ -930,7 +942,7 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
     const subtitle = document.createElement("span");
     subtitle.className = "device-subtitle";
     subtitle.classList.toggle("is-alert-active", isAlertFlagged(alert));
-    subtitle.textContent = `${ALERT_TYPE_LABELS[alert.alert_type]} ${Math.round(alert.threshold_m)} m · ${alertStateText(alert)}`;
+    subtitle.textContent = `${alertRuleText(alert)} · ${alertStateText(alert)}`;
     text.append(name, subtitle);
 
     const triggeredText = alertTriggeredText(alert);
@@ -962,6 +974,8 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
     typeSelect: null,
     anchorField: null,
     anchorSelect: null,
+    anchorNameField: null,
+    anchorNameInput: null,
     thresholdInput: null,
     thresholdUnit: null,
     submitButton: null,
@@ -972,10 +986,46 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
   // Only enter/exit alerts have an anchor point -- movement alerts measure
   // between consecutive fixes, not from a fixed point, so the field is
   // hidden rather than shown-but-irrelevant for that type.
-  function updateAlertDialogFieldsForType() {
+  function updateAlertDialogFields() {
     const isRadiusAlert = RADIUS_ALERT_TYPES.has(alertDialog.typeSelect.value);
     alertDialog.thresholdUnit.textContent = isRadiusAlert ? "m from anchor" : "m between fixes";
     alertDialog.anchorField.hidden = !isRadiusAlert;
+    alertDialog.anchorNameField.hidden = !isRadiusAlert || alertDialog.anchorSelect.value === "home";
+  }
+
+  function setAnchorOptions(existingAlert) {
+    const hasSavedPoint = existingAlert != null && existingAlert.anchor_lat != null;
+    const options = hasSavedPoint
+      ? [
+          ["home", "Home"],
+          ["saved", existingAlert.anchor_name || "Saved point"],
+          ["current", "Move to current location"],
+        ]
+      : [
+          ["home", "Home"],
+          ["current", "Current location"],
+        ];
+    alertDialog.anchorSelect.textContent = "";
+    for (const [value, text] of options) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = text;
+      alertDialog.anchorSelect.append(option);
+    }
+    alertDialog.anchorSelect.value = hasSavedPoint ? "saved" : "home";
+    alertDialog.anchorNameInput.value = existingAlert?.anchor_name ?? "";
+  }
+
+  function buildAnchorNameField() {
+    const input = document.createElement("input");
+    input.type = "text";
+    input.maxLength = ANCHOR_NAME_MAX_LENGTH;
+    input.autocomplete = "off";
+    input.placeholder = "Saved point";
+    input.className = "dialog-input";
+    alertDialog.anchorNameInput = input;
+    alertDialog.anchorNameField = createField("Place name (optional)", input);
+    return alertDialog.anchorNameField;
   }
 
   function buildThresholdField() {
@@ -1007,10 +1057,7 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
 
     alertDialog.deviceSelect = createSelect([]);
     alertDialog.typeSelect = createSelect(Object.entries(ALERT_TYPE_LABELS));
-    alertDialog.anchorSelect = createSelect([
-      ["home", "Home"],
-      ["current", "Current location"],
-    ]);
+    alertDialog.anchorSelect = createSelect([]);
     alertDialog.anchorField = createField("Measured from", alertDialog.anchorSelect);
     alertDialog.submitButton = createSubmitButton("Add");
 
@@ -1018,6 +1065,7 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
       createField("Device", alertDialog.deviceSelect),
       createField("Alert type", alertDialog.typeSelect),
       alertDialog.anchorField,
+      buildAnchorNameField(),
       buildThresholdField(),
       createActions(
         createButton("Cancel", "btn-ghost", () => dialog.close()),
@@ -1026,7 +1074,8 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
     );
     dialog.append(form);
 
-    alertDialog.typeSelect.addEventListener("change", updateAlertDialogFieldsForType);
+    alertDialog.typeSelect.addEventListener("change", updateAlertDialogFields);
+    alertDialog.anchorSelect.addEventListener("change", updateAlertDialogFields);
 
     form.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -1036,11 +1085,13 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
 
       const alertType = alertDialog.typeSelect.value;
       const anchor = RADIUS_ALERT_TYPES.has(alertType) ? alertDialog.anchorSelect.value : "home";
+      const anchorName = anchor === "home" ? null : alertDialog.anchorNameInput.value.trim() || null;
+      const fields = { alert_type: alertType, threshold_m: thresholdM, anchor, anchor_name: anchorName };
       dialog.close();
       if (alertDialog.editingId != null) {
-        updateAlertRequest(alertDialog.editingId, alertType, thresholdM, anchor);
+        updateAlertRequest(alertDialog.editingId, fields);
       } else {
-        createAlertRequest(deviceId, alertType, thresholdM, anchor);
+        createAlertRequest(deviceId, fields);
       }
     });
 
@@ -1072,33 +1123,27 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
       alertDialog.deviceSelect.disabled = true;
       alertDialog.typeSelect.value = existingAlert.alert_type;
       alertDialog.thresholdInput.value = String(Math.round(existingAlert.threshold_m));
-      alertDialog.anchorSelect.value = existingAlert.anchor_lat != null ? "current" : "home";
       alertDialog.submitButton.textContent = "Save";
     } else {
       alertDialog.deviceSelect.disabled = false;
       if (preselectDeviceId != null) alertDialog.deviceSelect.value = String(preselectDeviceId);
       alertDialog.typeSelect.value = "movement";
       alertDialog.thresholdInput.value = String(DEFAULT_ALERT_THRESHOLD_M);
-      alertDialog.anchorSelect.value = "home";
       alertDialog.submitButton.textContent = "Add";
     }
-    updateAlertDialogFieldsForType();
+    setAnchorOptions(existingAlert);
+    updateAlertDialogFields();
 
     alertDialog.element.showModal();
     alertDialog.deviceSelect.focus();
   }
 
-  async function createAlertRequest(deviceId, alertType, thresholdM, anchor = "home") {
+  async function createAlertRequest(deviceId, fields) {
     try {
       const created = await fetchJson(`${API}/alerts`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          device_id: deviceId,
-          alert_type: alertType,
-          threshold_m: thresholdM,
-          anchor,
-        }),
+        body: JSON.stringify({ device_id: deviceId, ...fields }),
       });
       // Marks just this row to animate in, so the new alert is findable in a
       // list that's otherwise sorted by device name rather than recency.
@@ -1113,12 +1158,12 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
     }
   }
 
-  async function updateAlertRequest(alertId, alertType, thresholdM, anchor = "home") {
+  async function updateAlertRequest(alertId, fields) {
     try {
       await fetchJson(`${API}/alerts/${alertId}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ alert_type: alertType, threshold_m: thresholdM, anchor }),
+        body: JSON.stringify(fields),
       });
       await loadAlerts();
       renderDeviceList();

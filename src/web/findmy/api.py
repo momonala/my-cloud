@@ -7,6 +7,8 @@ emoji, and the alert definitions that src/findmy/alerts.py evaluates from the
 poller rather than from a request.
 """
 
+import sqlite3
+
 from flask import Blueprint
 from flask import abort
 from flask import jsonify
@@ -30,6 +32,7 @@ from src.findmy.db import set_device_icon
 from src.findmy.db import update_alert
 from src.findmy.poller import poller_state
 from src.web.auth import require_write_token
+from src.web.findmy.schemas import Anchor
 from src.web.findmy.schemas import parse_alert_payload
 from src.web.findmy.schemas import parse_alert_update_payload
 from src.web.findmy.schemas import parse_icon_payload
@@ -113,19 +116,23 @@ def get_alerts() -> ResponseReturnValue:
 @bp.post("/alerts")
 def post_alert() -> ResponseReturnValue:
     require_write_token()
-    device_id, alert_type, threshold_m, anchor = parse_alert_payload()
+    device_id, fields = parse_alert_payload()
     anchor_lat = anchor_lon = None
     with connection() as conn:
-        if anchor == "current":
+        if fields.anchor is Anchor.CURRENT:
             location = latest_location_for(conn, device_id)
             if location is None:
                 abort(404, description=f"Unknown device_id: {device_id!r}.")
-            if location["latitude"] is None:
-                abort(400, description="Cannot anchor to current location: device has no fix yet.")
-            anchor_lat, anchor_lon = location["latitude"], location["longitude"]
+            anchor_lat, anchor_lon = _current_fix(location)
 
         alert_id = create_alert(
-            conn, device_id, alert_type, threshold_m, anchor_lat=anchor_lat, anchor_lon=anchor_lon
+            conn,
+            device_id,
+            fields.alert_type,
+            fields.threshold_m,
+            anchor_lat=anchor_lat,
+            anchor_lon=anchor_lon,
+            anchor_name=fields.anchor_name,
         )
         if alert_id is None:
             abort(404, description=f"Unknown device_id: {device_id!r}.")
@@ -137,27 +144,40 @@ def post_alert() -> ResponseReturnValue:
 @bp.put("/alerts/<int:alert_id>")
 def put_alert(alert_id: int) -> ResponseReturnValue:
     require_write_token()
-    alert_type, threshold_m, anchor = parse_alert_update_payload()
+    fields = parse_alert_update_payload()
     with connection() as conn:
         existing = get_alert(conn, alert_id)
         if existing is None:
             abort(404)
 
         anchor_lat = anchor_lon = None
-        if anchor == "current":
-            location = latest_location_for(conn, existing["device_id"])
-            if location is None or location["latitude"] is None:
-                abort(400, description="Cannot anchor to current location: device has no fix yet.")
-            anchor_lat, anchor_lon = location["latitude"], location["longitude"]
+        if fields.anchor is Anchor.CURRENT:
+            anchor_lat, anchor_lon = _current_fix(latest_location_for(conn, existing["device_id"]))
+        elif fields.anchor is Anchor.SAVED:
+            if existing["anchor_lat"] is None:
+                abort(400, description="Cannot keep the saved point: this alert is measured from home.")
+            anchor_lat, anchor_lon = existing["anchor_lat"], existing["anchor_lon"]
 
         updated = update_alert(
-            conn, alert_id, alert_type, threshold_m, anchor_lat=anchor_lat, anchor_lon=anchor_lon
+            conn,
+            alert_id,
+            fields.alert_type,
+            fields.threshold_m,
+            anchor_lat=anchor_lat,
+            anchor_lon=anchor_lon,
+            anchor_name=fields.anchor_name,
         )
         if not updated:
             abort(404)
         row = get_alert(conn, alert_id)
         assert row is not None
     return jsonify(serialize_alert(row))
+
+
+def _current_fix(location: sqlite3.Row | None) -> tuple[float, float]:
+    if location is None or location["latitude"] is None:
+        abort(400, description="Cannot anchor to current location: device has no fix yet.")
+    return location["latitude"], location["longitude"]
 
 
 @bp.delete("/alerts/<int:alert_id>")

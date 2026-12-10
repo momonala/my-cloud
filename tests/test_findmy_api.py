@@ -292,6 +292,104 @@ def test_put_alert_with_current_anchor_and_no_fix_yet_is_400(client, seed):
     assert response.status_code == 400
 
 
+def _create_saved_point_alert(client, anchor_name=None):
+    response = client.post(
+        "/api/findmy/alerts",
+        json={
+            "device_id": "tag-1",
+            "alert_type": "exit",
+            "threshold_m": 200,
+            "anchor": "current",
+            "anchor_name": anchor_name,
+        },
+    )
+    return response.get_json()
+
+
+def test_post_alert_with_current_anchor_stores_a_trimmed_anchor_name(client, seed):
+    seed(make_item("tag-1", make_location(52.5, 13.4)))
+
+    assert _create_saved_point_alert(client, "  Work ")["anchor_name"] == "Work"
+
+
+def test_post_alert_accepts_an_anchor_name_with_a_joined_emoji(client, seed):
+    seed(make_item("tag-1", make_location(52.5, 13.4)))
+
+    assert _create_saved_point_alert(client, "Home \U0001f3f3\ufe0f\u200d\U0001f308")[
+        "anchor_name"
+    ].startswith("Home")
+
+
+def test_post_alert_measured_from_home_drops_the_anchor_name(client, seed):
+    seed(make_item("tag-1", make_location(52.5, 13.4)))
+
+    response = client.post(
+        "/api/findmy/alerts",
+        json={"device_id": "tag-1", "alert_type": "exit", "threshold_m": 200, "anchor_name": "Work"},
+    )
+
+    assert response.get_json()["anchor_name"] is None
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"anchor": "saved"},
+        {"anchor": "current", "anchor_name": 5},
+        {"anchor": "current", "anchor_name": "x" * 41},
+    ],
+    ids=["saved-on-create", "non-string-name", "overlong-name"],
+)
+def test_post_alert_rejects_bad_anchor_fields(client, seed, extra):
+    seed(make_item("tag-1", make_location(52.5, 13.4)))
+
+    response = client.post(
+        "/api/findmy/alerts", json={"device_id": "tag-1", "alert_type": "exit", "threshold_m": 200, **extra}
+    )
+
+    assert response.status_code == 400
+
+
+def test_put_alert_with_saved_anchor_keeps_the_point_after_the_device_moved(client, seed):
+    seed(make_item("tag-1", make_location(52.5, 13.4)))
+    alert_id = _create_saved_point_alert(client)["id"]
+    seed(make_item("tag-1", make_location(48.1, 11.6, minutes_later(1))))
+
+    response = client.put(
+        f"/api/findmy/alerts/{alert_id}",
+        json={"alert_type": "exit", "threshold_m": 200, "anchor": "saved", "anchor_name": "Work"},
+    )
+
+    body = response.get_json()
+    assert response.status_code == 200
+    assert (body["anchor_lat"], body["anchor_lon"]) == (52.5, 13.4)
+    assert body["anchor_name"] == "Work"
+
+
+def test_put_alert_with_saved_anchor_on_a_home_alert_is_400(client, seed):
+    seed(make_item("tag-1", make_location(52.5, 13.4)))
+    alert_id = _create_alert(client, "exit")
+
+    response = client.put(
+        f"/api/findmy/alerts/{alert_id}", json={"alert_type": "exit", "threshold_m": 200, "anchor": "saved"}
+    )
+
+    assert response.status_code == 400
+
+
+def test_put_alert_back_to_home_clears_the_point_and_name(client, seed):
+    seed(make_item("tag-1", make_location(52.5, 13.4)))
+    alert_id = _create_saved_point_alert(client, "Work")["id"]
+
+    response = client.put(
+        f"/api/findmy/alerts/{alert_id}",
+        json={"alert_type": "exit", "threshold_m": 200, "anchor": "home", "anchor_name": "Work"},
+    )
+
+    body = response.get_json()
+    assert (body["anchor_lat"], body["anchor_name"]) == (None, None)
+
+
 def test_put_unknown_alert_is_404(client):
     response = client.put("/api/findmy/alerts/999", json={"alert_type": "movement", "threshold_m": 100})
 

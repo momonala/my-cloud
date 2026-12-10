@@ -25,5 +25,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # SQLite can't drop a column without a full table rebuild; not needed here.
     raise NotImplementedError("downgrade not supported for 0002_alert_anchor")

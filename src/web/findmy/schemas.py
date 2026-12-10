@@ -7,6 +7,9 @@ aborts 400 -- no route decides what a bad payload means.
 
 import math
 import sqlite3
+import unicodedata
+from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 from flask import abort
@@ -15,7 +18,16 @@ from flask import request
 from src.findmy.tracking import distance_from_home_m_at
 
 VALID_ALERT_TYPES = {"movement", "enter", "exit"}
-VALID_ANCHORS = {"home", "current"}
+
+
+class Anchor(StrEnum):
+    HOME = "home"
+    CURRENT = "current"
+    SAVED = "saved"
+
+
+# Mirrored by ANCHOR_NAME_MAX_LENGTH in src/web/findmy/static/dashboard.js.
+MAX_ANCHOR_NAME_LENGTH = 40
 
 # Sensible fallback emoji for common Apple device kinds (src/findmy/devices.py's
 # `device.device_type` values), used until a user sets their own via
@@ -75,6 +87,7 @@ def serialize_alert(row: sqlite3.Row) -> dict[str, Any]:
         "triggered_at": row["triggered_at"],
         "anchor_lat": row["anchor_lat"],
         "anchor_lon": row["anchor_lon"],
+        "anchor_name": row["anchor_name"],
     }
 
 
@@ -96,30 +109,44 @@ def parse_icon_payload() -> str | None:
     if "emoji" not in payload:
         abort(400, description=f"Body must be a JSON object with {_EMOJI_BODY_SHAPE}.")
 
-    emoji = payload["emoji"]
-    if emoji is None:
+    return _parse_optional_text(payload["emoji"], "emoji", MAX_ICON_LENGTH)
+
+
+def _parse_optional_text(value: object, field: str, max_length: int) -> str | None:
+    """Return `value` stripped, or None if null or blank, aborting 400 on junk."""
+    if value is None:
         return None
-    if not isinstance(emoji, str):
-        abort(400, description="'emoji' must be a string or null.")
-
-    emoji = emoji.strip()
-    if not emoji:
+    if not isinstance(value, str):
+        abort(400, description=f"'{field}' must be a string or null.")
+    value = value.strip()
+    if not value:
         return None
-    if len(emoji) > MAX_ICON_LENGTH:
-        abort(400, description=f"'emoji' must be at most {MAX_ICON_LENGTH} characters.")
-    if any(not character.isprintable() for character in emoji):
-        abort(400, description="'emoji' must not contain control characters.")
-    return emoji
+    if len(value) > max_length:
+        abort(400, description=f"'{field}' must be at most {max_length} characters.")
+    if any(unicodedata.category(character) == "Cc" for character in value):
+        abort(400, description=f"'{field}' must not contain control characters.")
+    return value
 
 
-def _parse_alert_fields(payload: dict[str, Any]) -> tuple[str, float, str]:
-    """Shared alert_type/threshold_m/anchor validation for create and update payloads, aborting 400 on junk.
+@dataclass(frozen=True)
+class AlertFields:
+    """The editable part of an alert, as parsed from a create or update body.
 
-    `anchor` is only meaningful for `enter`/`exit` alerts -- `"home"` (the
-    default) measures from the configured home coordinates, `"current"` tells
-    the caller to snapshot the device's current location as a fixed anchor
-    point instead. Ignored for `movement` alerts.
+    `anchor` only matters for `enter`/`exit` alerts: `"home"` (the default)
+    measures from the configured home coordinates, `"current"` tells the route
+    to snapshot the device's current location as a fixed point, and `"saved"`
+    keeps the alert's existing fixed point (edits only). `anchor_name` labels a
+    fixed point and is always None for `"home"`.
     """
+
+    alert_type: str
+    threshold_m: float
+    anchor: Anchor
+    anchor_name: str | None
+
+
+def _parse_alert_fields(payload: dict[str, Any]) -> AlertFields:
+    """Shared validation for create and update payloads, aborting 400 on junk."""
     alert_type = payload.get("alert_type")
     if alert_type not in VALID_ALERT_TYPES:
         abort(400, description=f"'alert_type' must be one of: {', '.join(sorted(VALID_ALERT_TYPES))}.")
@@ -130,29 +157,35 @@ def _parse_alert_fields(payload: dict[str, Any]) -> tuple[str, float, str]:
     if not math.isfinite(threshold_m) or threshold_m <= 0:
         abort(400, description="'threshold_m' must be a finite number greater than 0.")
 
-    anchor = payload.get("anchor", "home")
-    if anchor not in VALID_ANCHORS:
-        abort(400, description=f"'anchor' must be one of: {', '.join(sorted(VALID_ANCHORS))}.")
+    anchor_value = payload.get("anchor", Anchor.HOME)
+    if anchor_value not in set(Anchor):
+        abort(400, description=f"'anchor' must be one of: {', '.join(sorted(Anchor))}.")
+    anchor = Anchor(anchor_value)
 
-    return alert_type, float(threshold_m), anchor
+    anchor_name = _parse_optional_text(payload.get("anchor_name"), "anchor_name", MAX_ANCHOR_NAME_LENGTH)
+    if anchor is Anchor.HOME:
+        anchor_name = None
+
+    return AlertFields(alert_type, float(threshold_m), anchor, anchor_name)
 
 
-def parse_alert_payload() -> tuple[str, str, float, str]:
-    """Return (device_id, alert_type, threshold_m, anchor) from the request body, aborting 400 on junk."""
+def parse_alert_payload() -> tuple[str, AlertFields]:
+    """Return (device_id, fields) from the request body, aborting 400 on junk."""
     payload = _json_object_body("'device_id', 'alert_type', and 'threshold_m'")
 
     device_id = payload.get("device_id")
     if not isinstance(device_id, str) or not device_id:
         abort(400, description="'device_id' must be a non-empty string.")
 
-    alert_type, threshold_m, anchor = _parse_alert_fields(payload)
-    return device_id, alert_type, threshold_m, anchor
+    fields = _parse_alert_fields(payload)
+    if fields.anchor is Anchor.SAVED:
+        abort(400, description="'anchor' can't be 'saved' for a new alert: it has no saved point yet.")
+    return device_id, fields
 
 
-def parse_alert_update_payload() -> tuple[str, float, str]:
-    """Return (alert_type, threshold_m, anchor) from the request body, aborting 400 on junk.
+def parse_alert_update_payload() -> AlertFields:
+    """Return the alert's new fields from the request body, aborting 400 on junk.
 
-    No `device_id` here -- an alert's device is fixed at creation, so editing
-    only ever touches type/threshold/anchor.
+    No `device_id` here -- an alert's device is fixed at creation.
     """
     return _parse_alert_fields(_json_object_body("'alert_type' and 'threshold_m'"))
