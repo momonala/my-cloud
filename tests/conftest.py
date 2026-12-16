@@ -17,6 +17,7 @@ import src.findmy.db as db
 import src.findmy.telegram as telegram
 from src.findmy.tracking import Location
 from src.findmy.tracking import TrackedItem
+from src.photos import library as photo_library
 from src.web.app import create_app
 
 # Fixed so that anything deriving an age or ordering from it is deterministic.
@@ -67,6 +68,13 @@ def conn(tmp_path):
     connection = core_db.get_connection(db_path)
     yield connection
     connection.close()
+
+
+@pytest.fixture
+def library_conn(tmp_path):
+    """A photo library in the same temp directory a backup or prune writes into."""
+    with photo_library.library(tmp_path) as connection:
+        yield connection
 
 
 @pytest.fixture

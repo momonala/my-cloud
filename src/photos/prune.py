@@ -1,19 +1,13 @@
-"""Carry out the deletions the gallery's marks decide on.
+"""Carry out the gallery's marks, checking the copy a mark leaves behind before the other goes.
 
-Whichever copy a mark leaves behind is checked before the other goes. An `icloud`
-mark needs the drive to hold every recorded file at its recorded size and hash. A
-`drive` mark needs iCloud to still hold the asset outside Recently Deleted, asked
-live at deletion time because the library's view is only as fresh as the last
-pull. `everywhere` deletes the last copy on purpose and is not checked.
-
-Deleting from iCloud moves the asset to Recently Deleted, where Apple keeps it
-for 30 days; deleting from the drive is permanent.
+An iCloud delete lands in Recently Deleted for 30 days; a drive delete is permanent.
 """
 
 from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
+from dataclasses import field
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +15,6 @@ from src.photos import library
 from src.photos import queries
 from src.photos.drive import damage
 from src.photos.icloud_source import AssetNotFound
-from src.photos.icloud_source import delete_asset
 from src.photos.icloud_source import fetch_asset
 from src.photos.icloud_source import is_in_trash
 from src.photos.library import BackedUpFile
@@ -43,12 +36,7 @@ class Target:
     filename: str
     mark: Mark
     in_icloud: bool
-    icloud_bytes: int
     files: tuple[BackedUpFile, ...]
-
-    @property
-    def drive_bytes(self) -> int:
-        return sum(item.size_bytes for item in self.files)
 
     @property
     def frees_icloud(self) -> bool:
@@ -74,46 +62,29 @@ class PrunePlan:
     ready: tuple[Target, ...] = ()
     blocked: tuple[Blocked, ...] = ()
 
-    @property
-    def is_empty(self) -> bool:
-        return not self.ready
 
-    def icloud_bytes(self, mark: Mark | None = None) -> int:
-        """What iCloud gets back, from every ready target or only those of one mark."""
-        return sum(target.icloud_bytes for target in self._of(mark) if target.frees_icloud)
-
-    def drive_bytes(self, mark: Mark | None = None) -> int:
-        """What the drive gets back, from every ready target or only those of one mark."""
-        return sum(target.drive_bytes for target in self._of(mark) if target.frees_drive)
-
-    def _of(self, mark: Mark | None) -> list[Target]:
-        return [target for target in self.ready if mark is None or target.mark == mark]
-
-
-@dataclass(frozen=True)
+@dataclass
 class PruneOutcome:
-    """What a prune actually did."""
+    """What a prune actually did. `removed_files` are drive-relative paths."""
 
-    freed_icloud: tuple[str, ...] = ()
-    freed_drive: tuple[str, ...] = ()
-    failures: tuple[tuple[str, str], ...] = ()
-    icloud_bytes: int = 0
-    drive_bytes: int = 0
+    freed_icloud: int = 0
+    freed_drive: int = 0
+    failures: list[tuple[str, str]] = field(default_factory=list)
+    removed_files: list[str] = field(default_factory=list)
 
 
-def build_plan(conn: sqlite3.Connection, directory: Path, *, mark: Mark | None = None) -> PrunePlan:
-    """Sort every pending mark, or those of one kind, into what this run will delete and what it will not."""
+def build_plan(conn: sqlite3.Connection, directory: Path) -> PrunePlan:
+    """Sort every pending mark into what this run will delete and what it will not."""
     held = library.backed_up(conn)
     ready: list[Target] = []
     blocked: list[Blocked] = []
-    for row in queries.pending_marks(conn, mark):
+    for row in queries.pending_marks(conn):
         asset = held.get(row["asset_id"])
         target = Target(
             asset_id=row["asset_id"],
             filename=row["filename"],
             mark=Mark(row["mark"]),
             in_icloud=bool(row["in_icloud"]),
-            icloud_bytes=row["icloud_bytes"],
             files=asset.files if asset else (),
         )
         reason = _refusal(target, directory)
@@ -152,36 +123,23 @@ def apply_plan(plan: PrunePlan, directory: Path, conn: sqlite3.Connection, *, ap
     started with. A failure on one asset is recorded and the run moves on; the
     mark is stamped executed only once everything it asked for has happened.
     """
-    freed_icloud: list[str] = []
-    freed_drive: list[str] = []
-    failures: list[tuple[str, str]] = []
-    icloud_bytes = 0
-    drive_bytes = 0
-
+    outcome = PruneOutcome()
     for target in plan.ready:
         try:
             if target.frees_icloud:
-                delete_asset(fetch_asset(api, target.asset_id))
+                fetch_asset(api, target.asset_id).delete()
                 library.record_gone(conn, target.asset_id)
-                freed_icloud.append(target.asset_id)
-                icloud_bytes += target.icloud_bytes
+                outcome.freed_icloud += 1
             if target.frees_drive:
                 if target.mark == Mark.DRIVE:
                     _require_in_icloud(api, target)
                 _remove_from_drive(conn, target, directory)
-                freed_drive.append(target.asset_id)
-                drive_bytes += target.drive_bytes
-            queries.record_executed(conn, target.asset_id)
+                outcome.freed_drive += 1
+                outcome.removed_files.extend(item.relative_path for item in target.files)
+            queries.record_executed(conn, target.asset_id, target.mark)
         except Exception as error:  # noqa: BLE001 -- one asset's failure must not abandon the rest
-            failures.append((target.asset_id, f"{type(error).__name__}: {error}"))
-
-    return PruneOutcome(
-        freed_icloud=tuple(freed_icloud),
-        freed_drive=tuple(freed_drive),
-        failures=tuple(failures),
-        icloud_bytes=icloud_bytes,
-        drive_bytes=drive_bytes,
-    )
+            outcome.failures.append((target.asset_id, f"{type(error).__name__}: {error}"))
+    return outcome
 
 
 def _require_in_icloud(api: Any, target: Target) -> None:

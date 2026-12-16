@@ -1,8 +1,4 @@
-"""What one iCloud Photos asset is, independent of where it is stored.
-
-`icloud_source.py` builds these from CloudKit records and `library.py` writes
-them to the drive; nothing here knows about either.
-"""
+"""What one iCloud Photos asset is, independent of where it is stored."""
 
 from __future__ import annotations
 
@@ -17,11 +13,7 @@ from pydantic import field_validator
 
 
 class StoredResource(BaseModel):
-    """One stored variant of an asset: original, preview, thumbnail, live video.
-
-    Every variant occupies iCloud quota, which is why `total_storage_bytes`
-    sums all of them rather than the original alone.
-    """
+    """One stored variant of an asset: original, preview, thumbnail, live video. Each counts against quota."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -47,20 +39,12 @@ class GpsFix(BaseModel):
     @field_validator("timestamp")
     @classmethod
     def _as_utc(cls, value: datetime | None) -> datetime | None:
-        """GPS time is UTC by definition, but Apple's decoder drops the zone.
-
-        Left naive it is the one datetime on the asset that cannot be compared
-        with the others.
-        """
+        """GPS time is UTC by definition, but Apple's decoder drops the zone."""
         return value.replace(tzinfo=UTC) if value and value.tzinfo is None else value
 
 
 class PhotoMetadata(BaseModel):
-    """Everything one iCloud Photos asset exposes, minus the pixels.
-
-    `extra="forbid"`: a record written by an older schema fails loudly instead
-    of reading as a pile of `None`.
-    """
+    """Everything one iCloud Photos asset exposes, minus the pixels."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -110,20 +94,3 @@ class PhotoMetadata(BaseModel):
     location: GpsFix | None = None
     # Raw EXIF/TIFF/GPS plist, its shape varying by camera.
     exif: dict[str, Any] | None = None
-
-    @property
-    def original(self) -> StoredResource | None:
-        return self.resources.get("original")
-
-    @property
-    def original_size_bytes(self) -> int | None:
-        return self.original.size_bytes if self.original else None
-
-    @property
-    def live_video(self) -> StoredResource | None:
-        """A Live Photo's motion clip. Absent on stills and on movie assets."""
-        return self.resources.get("original_video")
-
-    @property
-    def live_video_size_bytes(self) -> int | None:
-        return self.live_video.size_bytes if self.live_video else None

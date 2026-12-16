@@ -27,7 +27,9 @@ from src.findmy.tracking import render_items
 from src.findmy.tracking import sort_items
 from src.photos.cli import app as photos_app
 
-app = typer.Typer(help="Find My: locate iCloud devices and AirTags.", no_args_is_help=True)
+app = typer.Typer(
+    help="Personal iCloud tools: Find My devices and AirTags, and the photo backup.", no_args_is_help=True
+)
 app.add_typer(photos_app, name="photos")
 
 _SortOption = typer.Option(SortKey.DISTANCE, "--sort", help="Order results by this field.")

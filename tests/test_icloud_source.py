@@ -1,141 +1,183 @@
-"""Finding the live assets a download needs.
+"""The pyicloud adapter: downloads, lookups by id, and signing in, against fakes of pyicloud's objects."""
 
-The rank semantics are counter-intuitive and were confirmed against the real
-API: rank 0 is an album's *newest* asset, and ASCENDING reads forward from a
-rank towards older assets. So paging ranks upward with ASCENDING walks newest
-to oldest, and a video just taken is in the first page.
-
-The fake album below reproduces exactly that, so the walk stays pinned against
-someone (reasonably) assuming DESCENDING is what gives newest-first.
-"""
-
-from collections.abc import Callable
-from collections.abc import Iterator
-from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
+from pathlib import Path
 from typing import Any
 
 import pytest
-from pyicloud.services.photos_cloudkit.constants import DirectionEnum
+import requests
+from pyicloud.exceptions import PyiCloudFailedLoginException
 
-from src.photos.icloud_source import find_assets
+from src.core.errors import InteractiveAuthRequiredError
+from src.core.errors import LoginFailedError
+from src.photos import icloud_source
+from src.photos.icloud_source import LIBRARY_ALBUM
+from src.photos.icloud_source import AssetNotFound
+from src.photos.icloud_source import DownloadError
+from src.photos.icloud_source import download_resource
+from src.photos.icloud_source import fetch_asset
+from src.photos.icloud_source import is_in_trash
+
+SIGNED_URL = "https://cvws.icloud-content.com/B/secret-signature/IMG_1.HEIC"
+
+
+class FailingResponse:
+    """A streamed response that fails the way `requests` does, URL in the message."""
+
+    def __init__(self, failure: Exception, *, mid_stream: bool) -> None:
+        self.failure = failure
+        self.mid_stream = mid_stream
+
+    def __enter__(self) -> "FailingResponse":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def raise_for_status(self) -> None:
+        if not self.mid_stream:
+            raise self.failure
+
+    def iter_content(self, chunk_size: int) -> Any:
+        yield b"partial bytes"
+        raise self.failure
 
 
 @dataclass
-class FakeAsset:
-    id: str
-
-
-@dataclass
-class FakeAlbum:
-    """An album ranked newest-first, the way CloudKit ranks one."""
-
-    size: int
-    page_size: int = 100
-    requests: list[int] = field(default_factory=list)
-
-    def __post_init__(self) -> None:
-        self.assets = [FakeAsset(id=f"asset-{rank:04d}") for rank in range(self.size)]
-
-    def __len__(self) -> int:
-        return self.size
-
-    def _get_photos_at(self, start_rank: int, direction: DirectionEnum, page_size: int) -> list[FakeAsset]:
-        assert direction is DirectionEnum.ASCENDING
-        self.requests.append(start_rank)
-        return self.assets[start_rank : start_rank + page_size]
-
-
-@dataclass
-class FakeApi:
-    album: FakeAlbum | None
+class DownloadApi:
+    response: FailingResponse
 
     @property
-    def photos(self) -> "FakeApi":
+    def session(self) -> "DownloadApi":
+        return self
+
+    def get(self, url: str, **_: Any) -> FailingResponse:
+        return self.response
+
+
+@dataclass
+class DownloadAsset:
+    url: str | None
+    filename: str = "IMG_1.HEIC"
+
+    def download_url(self, version: str) -> str | None:
+        return self.url
+
+
+def http_error() -> requests.HTTPError:
+    response = requests.Response()
+    response.status_code = 410
+    return requests.HTTPError(f"410 Client Error: Gone for url: {SIGNED_URL}", response=response)
+
+
+@pytest.mark.parametrize(
+    ("failure", "mid_stream", "reported"),
+    [
+        (http_error(), False, "HTTP 410"),
+        (requests.ConnectionError(f"Connection reset for url: {SIGNED_URL}"), True, "ConnectionError"),
+    ],
+    ids=["http_status", "reset_mid_stream"],
+)
+def test_a_failed_download_leaves_nothing_behind_and_keeps_the_signed_url_out_of_the_error(
+    tmp_path: Path, failure: Exception, mid_stream: bool, reported: str
+) -> None:
+    destination = tmp_path / "IMG_1.HEIC"
+    api = DownloadApi(FailingResponse(failure, mid_stream=mid_stream))
+
+    with pytest.raises(DownloadError) as raised:
+        download_resource(api, DownloadAsset(SIGNED_URL), destination, version="original")
+
+    assert str(raised.value) == f"IMG_1.HEIC: {reported}"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_asset_with_no_such_resource_raises_before_any_request(tmp_path: Path) -> None:
+    with pytest.raises(DownloadError, match="no original_video resource"):
+        download_resource(object(), DownloadAsset(None), tmp_path / "IMG_1.MOV", version="original_video")
+
+
+class Record(dict):
+    """A raw CloudKit record: pyicloud's field reader takes a dict, the lookup reads `recordType`."""
+
+    def __init__(self, record_type: str, **fields: Any) -> None:
+        super().__init__(fields={name: {"value": value} for name, value in fields.items()})
+        self.recordType = record_type
+
+
+@dataclass
+class LookupApi:
+    """Answers record lookups by name, the way CloudKit's private zone does."""
+
+    records: dict[str, list[Record]]
+    looked_up: list[str] = field(default_factory=list)
+
+    @property
+    def photos(self) -> "LookupApi":
         return self
 
     @property
-    def albums(self) -> dict[str, FakeAlbum | None]:
-        return {"Library": self.album}
+    def _private_client(self) -> "LookupApi":
+        return self
+
+    @property
+    def albums(self) -> dict[str, Any]:
+        library = type("Library", (), {"zone_id": {"zoneName": "PrimarySync"}, "service": None})
+        return {LIBRARY_ALBUM: type("Album", (), {"_library": library})}
+
+    def lookup(self, record_names: list[str], zone_id: Any) -> Any:
+        [name] = record_names
+        self.looked_up.append(name)
+        return type("Response", (), {"records": self.records.get(name, [])})
 
 
-def crawl(
-    album: FakeAlbum | None,
-    wanted: set[str],
-    *,
-    on_page: Callable[[str, int], None] = lambda *_: None,
-    resume_from: Mapping[str, int] | None = None,
-) -> Iterator[Any]:
-    """Walk the Library album of a fake account for `wanted`."""
-    return find_assets(FakeApi(album), wanted, ["Library"], on_page=on_page, resume_from=resume_from or {})
+@pytest.mark.parametrize("trashed", [False, True])
+def test_an_asset_is_looked_up_by_id_through_its_master_record(trashed: bool) -> None:
+    api = LookupApi(
+        {
+            "asset-1": [Record("CPLAsset", masterRef={"recordName": "master-1"}, isDeleted=int(trashed))],
+            "master-1": [Record("CPLMaster")],
+        }
+    )
+
+    asset = fetch_asset(api, "asset-1")
+
+    assert api.looked_up == ["asset-1", "master-1"]
+    assert is_in_trash(asset) is trashed
 
 
-@pytest.mark.parametrize("size", [0, 100, 101])
-def test_every_wanted_asset_is_found_whatever_the_album_size(size: int) -> None:
-    """A page-boundary slip would silently leave a video unbacked."""
-    album = FakeAlbum(size=size)
-    wanted = {f"asset-{rank:04d}" for rank in range(size)}
-
-    found = {asset.id for asset in crawl(album, wanted)}
-
-    assert found == wanted
-
-
-def test_a_recently_taken_video_is_found_in_the_first_page() -> None:
-    """Rank 0 is the newest asset, so this must not cost a library crawl."""
-    album = FakeAlbum(size=9619)
-
-    found = [asset.id for asset in crawl(album, {"asset-0000"})]
-
-    assert found == ["asset-0000"]
-    assert album.requests == [0]
+@pytest.mark.parametrize(
+    "records",
+    [{}, {"asset-1": [Record("CPLAsset")]}],
+    ids=["no_asset_record", "no_master_reference"],
+)
+def test_an_id_icloud_cannot_resolve_is_not_found(records: dict[str, list[Record]]) -> None:
+    """A `drive` mark relies on this to refuse deleting what may be the last copy."""
+    with pytest.raises(AssetNotFound):
+        fetch_asset(LookupApi(records), "asset-1")
 
 
-def test_the_walk_stops_as_soon_as_the_last_wanted_asset_turns_up() -> None:
-    album = FakeAlbum(size=9619)
+@pytest.mark.parametrize(
+    ("service", "expected"),
+    [
+        (PyiCloudFailedLoginException("bad password"), LoginFailedError),
+        (type("Service", (), {"requires_2fa": True}), InteractiveAuthRequiredError),
+    ],
+    ids=["login_refused", "wants_2fa"],
+)
+def test_signing_in_never_prompts_and_reports_why_it_could_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, service: Any, expected: type[Exception]
+) -> None:
+    """The gallery's prune runs on a worker thread, where a 2FA prompt would hang forever."""
 
-    list(crawl(album, {"asset-0150"}))
+    def build(*_: Any, **__: Any) -> Any:
+        if isinstance(service, Exception):
+            raise service
+        return service()
 
-    assert album.requests == [0, 100]
+    monkeypatch.setattr(icloud_source, "require_credentials", lambda: ("me@example.com", "secret"))
+    monkeypatch.setattr(icloud_source, "SESSION_DIR", tmp_path)
+    monkeypatch.setattr(icloud_source, "PyiCloudService", build)
 
-
-def test_an_id_in_no_album_costs_one_bounded_pass() -> None:
-    """A stale id must not cost a crawl per id, which `_get_photo` would."""
-    album = FakeAlbum(size=250)
-
-    found = list(crawl(album, {"asset-9999"}))
-
-    assert found == []
-    assert album.requests == [0, 100, 200]
-
-
-def test_a_missing_album_is_skipped_rather_than_raising() -> None:
-    assert list(crawl(None, {"asset-1"})) == []
-
-
-def test_the_crawl_reports_each_page_it_reads() -> None:
-    """A backup whose gap is the oldest assets pages past everything it has.
-
-    Without this the progress bar sits at zero for minutes with nothing to say
-    whether the crawl is alive.
-    """
-    album = FakeAlbum(size=500)
-    pages: list[tuple[str, int]] = []
-
-    def on_page(album_name: str, next_offset: int) -> None:
-        pages.append((album_name, next_offset))
-
-    list(crawl(album, {"asset-0450"}, on_page=on_page))
-
-    assert pages == [("Library", 100), ("Library", 200), ("Library", 300), ("Library", 400)]
-
-
-def test_a_resumed_crawl_starts_where_the_last_one_stopped() -> None:
-    """Re-opening the session must not re-walk the library it already read."""
-    album = FakeAlbum(size=9619)
-
-    found = [asset.id for asset in crawl(album, {"asset-5400"}, resume_from={"Library": 5300})]
-
-    assert found == ["asset-5400"]
-    assert album.requests == [5300, 5400], "paid for two pages, not fifty-four"
+    with pytest.raises(expected):
+        icloud_source.authenticate()

@@ -41,9 +41,7 @@ class UnrenderableAsset(RuntimeError):
 def thumbnail(original: Path, size: str) -> Path:
     """The cached JPEG for `original` at `size`, building it if it is not there.
 
-    Raises:
-        FileNotFoundError: If the original is not on the drive.
-        UnrenderableAsset: If Pillow cannot decode it, or ffmpeg cannot take a frame from it.
+    Raises FileNotFoundError without the original, UnrenderableAsset if nothing can decode it.
     """
     edge = SIZES[size]
     cached = _cache_path(original, size)
@@ -73,11 +71,7 @@ def thumbnail(original: Path, size: str) -> Path:
 
 
 def _poster_frame(video: Path) -> Path:
-    """A still from the first second of `video`, as a temporary JPEG.
-
-    Raises:
-        UnrenderableAsset: If there is no ffmpeg, or it cannot read the file.
-    """
+    """The first frame of `video` as a temporary JPEG, or UnrenderableAsset without a usable ffmpeg."""
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise UnrenderableAsset(f"{video.name}: no ffmpeg on PATH to take a frame from")
@@ -92,8 +86,6 @@ def _poster_frame(video: Path) -> Path:
                 "-nostdin",
                 "-loglevel",
                 "error",
-                "-ss",
-                "0",
                 "-i",
                 str(video),
                 "-frames:v",
@@ -115,6 +107,12 @@ def _poster_frame(video: Path) -> Path:
         frame.unlink(missing_ok=True)
         raise UnrenderableAsset(f"{video.name}: {detail}")
     return frame
+
+
+def forget(original: Path) -> None:
+    """Drop every cached size of `original`, once it has left the drive."""
+    for size in SIZES:
+        _cache_path(original, size).unlink(missing_ok=True)
 
 
 def _cache_path(original: Path, size: str) -> Path:

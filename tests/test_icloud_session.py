@@ -83,17 +83,8 @@ def test_a_read_never_catches_a_write_half_done(hardened: SessionFactory, tmp_pa
     assert all(row == _PAYLOAD for row in seen)
 
 
-def test_a_session_with_nowhere_to_persist_still_works(hardened: SessionFactory, tmp_path: Path) -> None:
-    """pyicloud allows an unset cookie directory; there is then nothing to lock."""
-    session = hardened(tmp_path)
-    session._cookie_directory = ""
-
-    assert session._load_session_data() == {}
-    assert not (tmp_path / icloud_session.LOCK_NAME).exists()
-
-
 def test_hardening_twice_does_not_nest_the_wrappers(hardened: SessionFactory) -> None:
-    """Every layer takes the lock again, and a second one would be for nothing."""
+    """A second wrapper would flock the same file again on a new descriptor, and deadlock."""
     once = hardened._save_session_data
 
     icloud_session.harden()

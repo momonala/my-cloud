@@ -1,7 +1,4 @@
-"""Request parsing every feature shares.
-
-Anything only one feature needs belongs in that feature's own schemas module.
-"""
+"""Request parsing every feature shares."""
 
 from typing import Any
 

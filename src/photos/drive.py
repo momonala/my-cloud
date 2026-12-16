@@ -16,18 +16,6 @@ _IGNORED_NAMES = frozenset({".DS_Store", LIBRARY_NAME, LIBRARY_NAME + "-journal"
 _IGNORED_SUFFIXES = frozenset({".aae", ".part"})
 
 
-def media_files(directory: Path) -> list[Path]:
-    """Every media file under the directory, at any depth."""
-    return sorted(
-        path
-        for path in directory.rglob("*")
-        if path.is_file()
-        and not path.name.startswith(_IGNORED_PREFIXES)
-        and path.name not in _IGNORED_NAMES
-        and path.suffix.lower() not in _IGNORED_SUFFIXES
-    )
-
-
 def damage(directory: Path, item: BackedUpFile) -> str | None:
     """What is wrong with one file the library records, or None if its bytes are as recorded."""
     path = directory / item.relative_path
@@ -42,8 +30,15 @@ def damage(directory: Path, item: BackedUpFile) -> str | None:
 
 
 def scan(directory: Path) -> dict[Path, int]:
-    """Map every media file on the drive to its size in bytes."""
-    return {path: path.stat().st_size for path in media_files(directory)}
+    """Map every media file on the drive, at any depth, to its size in bytes."""
+    return {
+        path: path.stat().st_size
+        for path in directory.rglob("*")
+        if path.is_file()
+        and not path.name.startswith(_IGNORED_PREFIXES)
+        and path.name not in _IGNORED_NAMES
+        and path.suffix.lower() not in _IGNORED_SUFFIXES
+    }
 
 
 def sha256(path: Path) -> str:

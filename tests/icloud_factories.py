@@ -1,9 +1,4 @@
-"""Builders for the iCloud backup tests.
-
-Kept out of `conftest.py`, which describes the Find My app's domain: these
-shapes belong to the optional photos subsystem and are imported explicitly by
-the tests that need them.
-"""
+"""Builders for the photo backup tests."""
 
 import sqlite3
 from collections.abc import Sequence
@@ -17,9 +12,10 @@ import pytest
 
 from src.photos import library
 from src.photos import prune
+from src.photos import pull_metadata
 from src.photos.drive import sha256
 from src.photos.icloud_source import AssetNotFound
-from src.photos.icloud_source import DeleteFailed
+from src.photos.icloud_source import PageTask
 from src.photos.library import BackedUpFile
 from src.photos.models import PhotoMetadata
 from src.photos.models import StoredResource
@@ -82,14 +78,33 @@ def record_backup(conn: sqlite3.Connection, directory: Path, asset_id: str, *pat
             )
             for index, path in enumerate(paths)
         ],
-        recorded_as="downloaded",
     )
 
 
+def serve_pages(monkeypatch: pytest.MonkeyPatch, *pages: list[PhotoMetadata] | Exception) -> None:
+    """Stand in for iCloud's album pages, one task per page, so the metadata pull runs for real."""
+    tasks = [PageTask(album=None, album_name="Library", offset=index) for index in range(len(pages))]
+    monkeypatch.setattr(pull_metadata, "build_page_tasks", lambda _api: tasks)
+
+    def fetch_page(task: PageTask) -> list[PhotoMetadata]:
+        page = pages[task.offset]
+        if isinstance(page, Exception):
+            raise page
+        return page
+
+    monkeypatch.setattr(pull_metadata, "fetch_page", fetch_page)
+
+
 @dataclass(frozen=True)
-class FakeAsset:
+class PruneAsset:
     id: str
     trashed: bool
+    icloud: "FakeICloud"
+
+    def delete(self) -> None:
+        if self.id in self.icloud.refuses:
+            raise RuntimeError(f"{self.id}: iCloud said no")
+        self.icloud.deleted.append(self.id)
 
 
 @dataclass
@@ -103,16 +118,10 @@ class FakeICloud:
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> "FakeICloud":
         monkeypatch.setattr(prune, "fetch_asset", self.fetch)
-        monkeypatch.setattr(prune, "delete_asset", self.delete)
         monkeypatch.setattr(prune, "is_in_trash", lambda asset: asset.trashed)
         return self
 
-    def fetch(self, api: object, asset_id: str) -> FakeAsset:
+    def fetch(self, api: object, asset_id: str) -> PruneAsset:
         if asset_id in self.missing:
             raise AssetNotFound(asset_id)
-        return FakeAsset(asset_id, trashed=asset_id in self.trashed)
-
-    def delete(self, asset: FakeAsset) -> None:
-        if asset.id in self.refuses:
-            raise DeleteFailed(f"{asset.id}: iCloud said no")
-        self.deleted.append(asset.id)
+        return PruneAsset(asset_id, trashed=asset_id in self.trashed, icloud=self)

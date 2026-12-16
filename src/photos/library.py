@@ -1,14 +1,9 @@
-"""The library database on the drive: every asset iCloud has shown us, and which of them it holds.
-
-`assets` is what iCloud reported and outlives the asset there; `files` is what is on this drive.
-Rollback journal, not WAL: WAL would strand `-wal`/`-shm` files on a removable exFAT drive.
-"""
+"""The library database on the drive: `assets` is what iCloud reported, `files` is what this drive holds."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
-from collections import Counter
 from collections.abc import Iterator
 from collections.abc import Sequence
 from contextlib import contextmanager
@@ -19,13 +14,11 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from src.photos.models import GpsFix
 from src.photos.models import PhotoMetadata
-from src.photos.models import StoredResource
 
 LIBRARY_NAME = "library.db"
 DUMP_NAME = LIBRARY_NAME + ".dump"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 ORIGINAL = "original"
 LIVE_VIDEO = "live_video"
@@ -119,8 +112,6 @@ CREATE TABLE IF NOT EXISTS files (
     relative_path TEXT NOT NULL UNIQUE,
     size_bytes    INTEGER NOT NULL,
     sha256        TEXT NOT NULL,
-    recorded_at   TEXT NOT NULL,
-    recorded_as   TEXT NOT NULL,
     PRIMARY KEY (asset_id, kind)
 ) WITHOUT ROWID;
 
@@ -131,18 +122,10 @@ CREATE TABLE IF NOT EXISTS marks (
     executed_at TEXT
 );
 
-CREATE TABLE IF NOT EXISTS album_counts (
-    album          TEXT PRIMARY KEY,
-    reported_count INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-
 CREATE INDEX IF NOT EXISTS idx_assets_date       ON assets (asset_date DESC);
 CREATE INDEX IF NOT EXISTS idx_assets_album_date ON assets (source_album, asset_date DESC);
 CREATE INDEX IF NOT EXISTS idx_assets_camera     ON assets (camera_model);
 CREATE INDEX IF NOT EXISTS idx_assets_type       ON assets (item_type);
-CREATE INDEX IF NOT EXISTS idx_files_sha256      ON files (sha256);
 """
 
 _ASSET_COLUMNS = (
@@ -189,20 +172,6 @@ _ASSET_COLUMNS = (
     "exif",
 )
 
-_TRANSLATED_COLUMNS = frozenset(
-    {
-        "icloud_bytes",
-        "latitude",
-        "longitude",
-        "altitude",
-        "gps_speed",
-        "gps_timestamp",
-        "keywords",
-        "people",
-        "exif",
-    }
-)
-
 
 class SchemaMismatch(RuntimeError):
     """The library on the drive was written by a different version of this tool."""
@@ -225,10 +194,6 @@ class BackedUpAsset:
     asset_id: str
     files: tuple[BackedUpFile, ...]
 
-    @property
-    def total_bytes(self) -> int:
-        return sum(item.size_bytes for item in self.files)
-
     def paths(self, directory: Path) -> list[Path]:
         return [directory / item.relative_path for item in self.files]
 
@@ -240,15 +205,10 @@ def exists(directory: Path) -> bool:
 
 @contextmanager
 def library(directory: Path) -> Iterator[sqlite3.Connection]:
-    """Open the drive's library for writing, creating the schema if the file is new.
-
-    Raises:
-        SchemaMismatch: If the file was written at another schema version.
-    """
+    """Open the drive's library for writing, creating the schema if the file is new."""
     conn = sqlite3.connect(directory / LIBRARY_NAME)
     try:
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=DELETE")
         conn.execute("PRAGMA foreign_keys=ON")
         if _schema_version(conn) == 0:
             conn.executescript(_SCHEMA)
@@ -262,11 +222,7 @@ def library(directory: Path) -> Iterator[sqlite3.Connection]:
 
 @contextmanager
 def reading(directory: Path) -> Iterator[sqlite3.Connection]:
-    """Open the library read-only, so a page view never writes a journal to the drive.
-
-    Raises:
-        SchemaMismatch: If the file was written at another schema version.
-    """
+    """Open the library read-only, so a page view never writes a journal to the drive."""
     conn = sqlite3.connect(f"file:{directory / LIBRARY_NAME}?mode=ro", uri=True)
     try:
         conn.row_factory = sqlite3.Row
@@ -289,57 +245,13 @@ def _require_current(conn: sqlite3.Connection, directory: Path) -> None:
 
 
 def replace_assets(conn: sqlite3.Connection, photos: Sequence[PhotoMetadata]) -> int:
-    """Record a crawl that read every album end to end: anything it did not return has left iCloud.
-
-    Returns:
-        How many assets iCloud still holds.
-    """
+    """Record a crawl that read every album end to end; return how many assets iCloud still holds."""
     survivors = {photo.id for photo in photos}
     with conn:
         _upsert(conn, photos)
         live = [row["id"] for row in conn.execute("SELECT id FROM assets WHERE in_icloud = 1")]
         _mark_gone(conn, [asset_id for asset_id in live if asset_id not in survivors])
-        _stamp_pull_time(conn)
-    return _live_count(conn)
-
-
-def merge_assets(
-    conn: sqlite3.Connection, fresh: Sequence[PhotoMetadata], *, exhaustive_albums: Sequence[str]
-) -> int:
-    """Lay a partial crawl over the library; only `exhaustive_albums` were read end to end.
-
-    Returns:
-        How many assets iCloud still holds.
-    """
-    survivors = {photo.id for photo in fresh}
-    with conn:
-        _upsert(conn, fresh)
-        departed = [asset_id for asset_id in _live_ids(conn, exhaustive_albums) if asset_id not in survivors]
-        _mark_gone(conn, departed)
-        _stamp_pull_time(conn)
-    return _live_count(conn)
-
-
-def load_assets(conn: sqlite3.Connection, *, in_icloud_only: bool = False) -> list[PhotoMetadata]:
-    """Every asset the library knows about, newest capture first.
-
-    Args:
-        in_icloud_only: Restrict to assets iCloud still holds. The default
-            includes the ones this drive is now the only copy of.
-    """
-    resources: dict[str, dict[str, StoredResource]] = {}
-    for row in conn.execute("SELECT * FROM asset_resources"):
-        resources.setdefault(row["asset_id"], {})[row["kind"]] = StoredResource(
-            size_bytes=row["size_bytes"],
-            content_type=row["content_type"],
-            width=row["width"],
-            height=row["height"],
-            checksum=row["checksum"],
-        )
-
-    where = "WHERE in_icloud = 1" if in_icloud_only else ""
-    rows = conn.execute(f"SELECT * FROM assets {where} ORDER BY asset_date DESC, id DESC")
-    return [_to_photo(row, resources.get(row["id"], {})) for row in rows]
+    return int(conn.execute("SELECT count(*) FROM assets WHERE in_icloud = 1").fetchone()[0])
 
 
 def write_dump(conn: sqlite3.Connection, directory: Path) -> int:
@@ -349,42 +261,11 @@ def write_dump(conn: sqlite3.Connection, directory: Path) -> int:
     try:
         with temp.open("w") as out:
             out.writelines(f"{line}\n" for line in conn.iterdump())
+            out.write(f"PRAGMA user_version={SCHEMA_VERSION};\n")
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
     return path.stat().st_size
-
-
-def known_ids(conn: sqlite3.Connection) -> set[str]:
-    """Every asset id the library has ever seen, freed ones included."""
-    return {row["id"] for row in conn.execute("SELECT id FROM assets")}
-
-
-def live_album_counts(conn: sqlite3.Connection) -> Counter[str]:
-    """How many assets iCloud still holds in each album, as this library sees it."""
-    rows = conn.execute(
-        "SELECT source_album, count(*) AS n FROM assets WHERE in_icloud = 1 GROUP BY source_album"
-    )
-    return Counter({row["source_album"]: row["n"] for row in rows})
-
-
-def save_album_counts(conn: sqlite3.Connection, counts: dict[str, int]) -> None:
-    """Record what iCloud reported, for the next pull to compare against."""
-    with conn:
-        conn.execute("DELETE FROM album_counts")
-        conn.executemany("INSERT INTO album_counts VALUES (?, ?)", sorted(counts.items()))
-
-
-def load_album_counts(conn: sqlite3.Connection) -> dict[str, int] | None:
-    """The baseline the last pull left, or None if there is none to trust yet."""
-    rows = conn.execute("SELECT album, reported_count FROM album_counts").fetchall()
-    return {row["album"]: row["reported_count"] for row in rows} if rows else None
-
-
-def pulled_at(conn: sqlite3.Connection) -> datetime | None:
-    """When the metadata was last refreshed, or None if it never has been."""
-    row = conn.execute("SELECT value FROM meta WHERE key = 'pulled_at'").fetchone()
-    return datetime.fromisoformat(row["value"]) if row else None
 
 
 def backed_up(conn: sqlite3.Connection) -> dict[str, BackedUpAsset]:
@@ -410,25 +291,17 @@ def _file_rank(item: BackedUpFile) -> int:
     return _FILE_ORDER.index(item.kind)
 
 
-def record_files(
-    conn: sqlite3.Connection, asset_id: str, files: Sequence[BackedUpFile], *, recorded_as: str
-) -> None:
+def record_files(conn: sqlite3.Connection, asset_id: str, files: Sequence[BackedUpFile]) -> None:
     """Note that this drive now holds `files` for `asset_id`, committed at once."""
-    now = stamp(datetime.now(UTC))
     with conn:
         conn.executemany(
             """
-            INSERT INTO files (asset_id, kind, relative_path, size_bytes, sha256, recorded_at, recorded_as)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO files (asset_id, kind, relative_path, size_bytes, sha256) VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(asset_id, kind) DO UPDATE SET
                 relative_path = excluded.relative_path, size_bytes = excluded.size_bytes,
-                sha256 = excluded.sha256, recorded_at = excluded.recorded_at,
-                recorded_as = excluded.recorded_as
+                sha256 = excluded.sha256
             """,
-            [
-                (asset_id, item.kind, item.relative_path, item.size_bytes, item.sha256, now, recorded_as)
-                for item in files
-            ],
+            [(asset_id, item.kind, item.relative_path, item.size_bytes, item.sha256) for item in files],
         )
 
 
@@ -472,32 +345,11 @@ def _write_resources(conn: sqlite3.Connection, photos: Sequence[PhotoMetadata]) 
     )
 
 
-def _live_ids(conn: sqlite3.Connection, albums: Sequence[str]) -> list[str]:
-    """Ids the library still believes iCloud holds in the named albums."""
-    placeholders = ",".join("?" * len(albums))
-    rows = conn.execute(
-        f"SELECT id FROM assets WHERE in_icloud = 1 AND source_album IN ({placeholders})", tuple(albums)
-    )
-    return [row["id"] for row in rows]
-
-
 def _mark_gone(conn: sqlite3.Connection, asset_ids: Sequence[str]) -> None:
     """Record that assets have left iCloud, stamping `icloud_gone_at` only on the way out."""
     conn.executemany(
         "UPDATE assets SET in_icloud = 0, icloud_gone_at = ? WHERE id = ? AND in_icloud = 1",
         [(stamp(datetime.now(UTC)), asset_id) for asset_id in asset_ids],
-    )
-
-
-def _live_count(conn: sqlite3.Connection) -> int:
-    return int(conn.execute("SELECT count(*) FROM assets WHERE in_icloud = 1").fetchone()[0])
-
-
-def _stamp_pull_time(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES ('pulled_at', ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (stamp(datetime.now(UTC)),),
     )
 
 
@@ -520,34 +372,6 @@ def _to_row(photo: PhotoMetadata) -> tuple[Any, ...]:
             field = getattr(photo, name)
             values[name] = stamp(field) if isinstance(field, datetime) else field
     return tuple(values[name] for name in _ASSET_COLUMNS)
-
-
-def _to_photo(row: sqlite3.Row, resources: dict[str, StoredResource]) -> PhotoMetadata:
-    """Rebuild the model a row was flattened from."""
-    fields: dict[str, Any] = {name: row[name] for name in _ASSET_COLUMNS if name not in _TRANSLATED_COLUMNS}
-    return PhotoMetadata.model_validate(
-        fields
-        | {
-            "total_storage_bytes": row["icloud_bytes"],
-            "keywords": json.loads(row["keywords"]) if row["keywords"] else None,
-            "people": json.loads(row["people"]),
-            "exif": json.loads(row["exif"]) if row["exif"] else None,
-            "location": _to_gps_fix(row),
-            "resources": resources,
-        }
-    )
-
-
-def _to_gps_fix(row: sqlite3.Row) -> GpsFix | None:
-    if row["latitude"] is None:
-        return None
-    return GpsFix(
-        latitude=row["latitude"],
-        longitude=row["longitude"],
-        altitude=row["altitude"],
-        speed=row["gps_speed"],
-        timestamp=row["gps_timestamp"],
-    )
 
 
 def stamp(value: datetime) -> str:
