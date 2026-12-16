@@ -1,22 +1,16 @@
-"""Read the media files sitting on the backup drive.
-
-Everything that touches the filesystem is here; the rest of the tool works from
-the `path -> size` mapping `scan` returns. Size is all the drive is asked for,
-because identifying a file is a library lookup, not an inference from bytes.
-"""
+"""The media files on the backup drive: list them, size them, and check them against the library."""
 
 from __future__ import annotations
 
 import hashlib
 from pathlib import Path
 
-from icloud_photo_metadata.library import DUMP_NAME
-from icloud_photo_metadata.library import LIBRARY_NAME
+from src.photos.library import DUMP_NAME
+from src.photos.library import LIBRARY_NAME
+from src.photos.library import BackedUpFile
 
 _HASH_CHUNK_BYTES = 1 << 20
 
-# Everything on the drive that is not media: macOS resource-fork stubs, Finder
-# droppings, the library and its journal, a partial download, an edit sidecar.
 _IGNORED_PREFIXES = ("._",)
 _IGNORED_NAMES = frozenset({".DS_Store", LIBRARY_NAME, LIBRARY_NAME + "-journal", DUMP_NAME})
 _IGNORED_SUFFIXES = frozenset({".aae", ".part"})
@@ -32,6 +26,19 @@ def media_files(directory: Path) -> list[Path]:
         and path.name not in _IGNORED_NAMES
         and path.suffix.lower() not in _IGNORED_SUFFIXES
     )
+
+
+def damage(directory: Path, item: BackedUpFile) -> str | None:
+    """What is wrong with one file the library records, or None if its bytes are as recorded."""
+    path = directory / item.relative_path
+    if not path.exists():
+        return f"missing: {item.relative_path}"
+    found = path.stat().st_size
+    if found != item.size_bytes:
+        return f"size changed: {item.relative_path} is {found:,} bytes, recorded as {item.size_bytes:,}"
+    if sha256(path) != item.sha256:
+        return f"hash mismatch: {item.relative_path}"
+    return None
 
 
 def scan(directory: Path) -> dict[Path, int]:

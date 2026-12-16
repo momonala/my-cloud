@@ -8,7 +8,7 @@ Personal iCloud tools sharing one Apple account and one web app.
 in the browser, and tells you how far each one is from home. It polls in the background and can message
 you on Telegram when something moves.
 
-**[Photos](icloud_photo_metadata/README.md)** copies your iCloud photo library onto an external drive so
+**[Photos](docs/photos.md)** copies your iCloud photo library onto an external drive so
 you can delete the originals from iCloud and get the storage back. What it saved is then browsable and
 filterable in the same web app.
 
@@ -38,11 +38,11 @@ no session, and asks for a 2FA code for one that was perfectly good. Measured on
 200 concurrent reads came back truncated. `src/core/icloud_session.py` puts an advisory file lock around
 every read and every write, and both entry points call it before building a session.
 
-For the photo tool, which has its own dependencies and its own entry point:
+The photo tool runs only where its drive plugs in. Set `PHOTOS_DIR` in `.env` to the backup directory,
+and `mycloud photos` and the gallery at `/photos` both appear; leave it unset, as on the Pi, and neither does.
 
 ```bash
-uv sync --group photos
-uv run --group photos python -m icloud_photo_metadata plan
+uv run mycloud photos plan
 ```
 
 ## Requirements
@@ -125,8 +125,8 @@ only your page uses goes in your page's folder. That line is the whole point of 
 
 ## Project structure
 
-The dependency arrow only points inward. `web/` may import `findmy/` and `core/`, `findmy/` may import
-`core/`, and `core/` imports neither.
+The dependency arrow only points inward. `web/` may import `findmy/`, `photos/` and `core/`; `findmy/` and
+`photos/` may import `core/`, and not each other; `core/` imports none of them.
 
 ```
 my-cloud/
@@ -141,6 +141,7 @@ my-cloud/
 │   │   ├── errors.py           exceptions the fetch layer raises
 │   │   └── telemetry.py        Spyglass logging and metrics
 │   ├── findmy/                 device and tracker tracking
+│   ├── photos/                 the photo backup: pipeline, the library on the drive, prune
 │   ├── maps/google_tiles.py    session-minted, disk-cached Google basemaps
 │   └── web/
 │       ├── app.py              app factory, shell routes, blueprint registration
@@ -150,7 +151,6 @@ my-cloud/
 │       ├── static/             tokens.css, shell.css, shared JS modules
 │       ├── findmy/             the Find My page and its routes
 │       └── photos/             the photo gallery and its routes
-├── icloud_photo_metadata/      the photo backup tool, own README and dep group
 ├── migrations/                 Alembic migrations for data/findmy.db
 ├── tests/
 └── install/, deploy.py         systemd units and the deploy CLI
@@ -175,7 +175,7 @@ There are no SQLAlchemy models in this project, so `--autogenerate` has nothing 
 will produce an empty migration.
 
 The photo library on the external drive does not use Alembic. It is a separate database with a separate
-lifetime, and its README explains why it needs no migration system at all.
+lifetime, and [docs/photos.md](docs/photos.md) explains why it needs no migration system at all.
 
 ## Observability
 

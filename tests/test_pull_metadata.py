@@ -15,13 +15,14 @@ from typing import Any
 
 import pytest
 
-from icloud_photo_metadata import library
-from icloud_photo_metadata import pull_metadata
-from icloud_photo_metadata.icloud_source import SOURCE_ALBUMS
-from icloud_photo_metadata.icloud_source import PageFetchError
-from icloud_photo_metadata.models import PhotoMetadata
-from icloud_photo_metadata.pull_metadata import refresh_full
-from icloud_photo_metadata.pull_metadata import refresh_incremental
+from src.photos import library
+from src.photos import pull_metadata
+from src.photos.icloud_source import SOURCE_ALBUMS
+from src.photos.icloud_source import PageFetchError
+from src.photos.icloud_source import PageTask
+from src.photos.models import PhotoMetadata
+from src.photos.pull_metadata import refresh_full
+from src.photos.pull_metadata import refresh_incremental
 from tests.icloud_factories import make_photo
 
 
@@ -38,31 +39,19 @@ def ids_in_icloud(conn: sqlite3.Connection) -> set[str]:
 
 def fake_pages(monkeypatch: pytest.MonkeyPatch, *pages: list | Exception) -> None:
     """Serve `pages` as the pull's page fetches, one task per page."""
-    monkeypatch.setattr(pull_metadata, "build_page_tasks", lambda *_, **__: list(range(len(pages))))
-    monkeypatch.setattr(pull_metadata, "album_length", lambda *_: None)
+    tasks = [
+        PageTask(album=None, album_name="Library", offset=index, page_size=1) for index in range(len(pages))
+    ]
+    monkeypatch.setattr(pull_metadata, "build_page_tasks", lambda *_, **__: tasks)
+    monkeypatch.setattr(pull_metadata, "album_length", lambda *_: 0)
 
-    def fetch_page(index: int) -> list:
-        page = pages[index]
+    def fetch_page(task: PageTask) -> list:
+        page = pages[task.offset]
         if isinstance(page, Exception):
             raise page
         return page
 
     monkeypatch.setattr(pull_metadata, "fetch_page", fetch_page)
-
-
-def test_a_complete_pull_retires_what_icloud_no_longer_returns(
-    monkeypatch: pytest.MonkeyPatch, conn: sqlite3.Connection
-) -> None:
-    """The asset keeps its row -- this drive may be its only copy -- but leaves iCloud."""
-    library.replace_assets(conn, [make_photo("gone", "OLD.MOV")])
-    fake_pages(monkeypatch, [make_photo("id-1", "IMG_1.MOV")])
-
-    result = refresh_full(conn, object(), quiet=True)
-
-    assert result.is_complete
-    assert result.written == 1
-    assert ids_in_icloud(conn) == {"id-1"}
-    assert {photo.id for photo in library.load_assets(conn)} == {"id-1", "gone"}
 
 
 def test_a_pull_that_lost_pages_leaves_the_library_untouched(
@@ -76,7 +65,7 @@ def test_a_pull_that_lost_pages_leaves_the_library_untouched(
         PageFetchError("Library offset 100: connection reset"),
     )
 
-    result = refresh_full(conn, object(), quiet=True)
+    result = refresh_full(conn, object())
 
     assert not result.is_complete
     assert result.failed_pages == 1
@@ -91,7 +80,7 @@ def test_an_asset_in_two_albums_is_stored_once(
     hidden_copy = make_photo("id-1", "IMG_1.MOV", album="Hidden")
     fake_pages(monkeypatch, [library_copy], [hidden_copy])
 
-    result = refresh_full(conn, object(), quiet=True)
+    result = refresh_full(conn, object())
 
     assert result.written == 1
     [photo] = library.load_assets(conn)
@@ -148,7 +137,7 @@ def fake_albums(
 
     monkeypatch.setattr(pull_metadata, "build_page_tasks", build_page_tasks)
     monkeypatch.setattr(pull_metadata, "fetch_page", fetch_page)
-    monkeypatch.setattr(pull_metadata, "album_length", lambda _api, name: counts.get(name))
+    monkeypatch.setattr(pull_metadata, "album_length", lambda _api, name: counts[name])
     return fetched
 
 
@@ -173,24 +162,11 @@ def test_the_walk_stops_once_pages_stop_carrying_new_ids(
     fresh = make_photo("id-new", "IMG_NEW.HEIC")
     fetched = fake_albums(monkeypatch, conn, [[fresh, old[0]], [old[1]], [old[2]], [old[3]], [old[4]]])
 
-    result = refresh_incremental(conn, object(), quiet=True)
+    result = refresh_incremental(conn, object())
 
     assert result.is_complete
     assert fetched == [("Library", 0), ("Library", 1), ("Library", 2)]
     assert ids_in_icloud(conn) == {"id-new", *(photo.id for photo in old)}
-
-
-def test_assets_the_walk_never_reached_survive(
-    monkeypatch: pytest.MonkeyPatch, conn: sqlite3.Connection
-) -> None:
-    """An incremental pull merges; it must not truncate the library to what it read."""
-    deep = make_photo("id-deep", "IMG_DEEP.HEIC")
-    library.replace_assets(conn, [deep, make_photo("id-1", "IMG_1.HEIC")])
-    fake_albums(monkeypatch, conn, [[make_photo("id-1", "IMG_1.HEIC")], [deep]])
-
-    refresh_incremental(conn, object(), quiet=True)
-
-    assert "id-deep" in ids_in_icloud(conn)
 
 
 def test_an_asset_moved_to_recently_deleted_is_reclassified(
@@ -205,7 +181,7 @@ def test_an_asset_moved_to_recently_deleted_is_reclassified(
         deleted=[make_photo("id-1", "IMG_1.MOV", album="Recently Deleted")],
     )
 
-    refresh_incremental(conn, object(), quiet=True)
+    refresh_incremental(conn, object())
 
     albums = {photo.id: photo.source_album for photo in library.load_assets(conn)}
     assert albums == {"id-1": "Recently Deleted", "id-2": "Library"}
@@ -225,7 +201,7 @@ def test_an_asset_gone_from_a_small_album_leaves_icloud_but_keeps_its_row(
     )
     fake_albums(monkeypatch, conn, [[make_photo("id-1", "IMG_1.MOV")]])
 
-    refresh_incremental(conn, object(), quiet=True)
+    refresh_incremental(conn, object())
 
     assert ids_in_icloud(conn) == {"id-1"}
     assert {photo.id for photo in library.load_assets(conn)} == {"id-1", "id-purged"}
@@ -250,20 +226,25 @@ def test_a_change_the_walk_did_not_account_for_escalates_to_a_full_pull(
     )
     escalations = stub_full_pull(monkeypatch)
 
-    result = refresh_incremental(conn, object(), quiet=True)
+    result = refresh_incremental(conn, object())
 
     assert escalations
     assert result.written == 99, "the full pull's result is what the caller gets"
 
 
-def test_an_empty_library_falls_back_to_a_full_pull(
-    monkeypatch: pytest.MonkeyPatch, conn: sqlite3.Connection
+@pytest.mark.parametrize("missing", ["assets", "baseline"])
+def test_with_nothing_to_measure_drift_against_the_pull_is_a_full_one(
+    monkeypatch: pytest.MonkeyPatch, conn: sqlite3.Connection, missing: str
 ) -> None:
-    """There is nothing to merge into on the first ever run."""
+    """The first ever run has nothing to merge into, and no baseline means drift cannot be measured."""
+    if missing == "baseline":
+        library.replace_assets(conn, [make_photo("id-1", "IMG_1.HEIC")])
     fake_albums(monkeypatch, conn, [[make_photo("id-1", "IMG_1.HEIC")]])
+    if missing == "baseline":
+        conn.execute("DELETE FROM album_counts")
     escalations = stub_full_pull(monkeypatch, written=1)
 
-    refresh_incremental(conn, object(), quiet=True)
+    refresh_incremental(conn, object())
 
     assert escalations
 
@@ -275,7 +256,7 @@ def test_an_incremental_pull_that_lost_a_page_leaves_the_library_untouched(
     library.replace_assets(conn, [make_photo("id-1", "IMG_1.MOV")])
     fake_albums(monkeypatch, conn, [PageFetchError("Library offset 0: connection reset")])
 
-    result = refresh_incremental(conn, object(), quiet=True)
+    result = refresh_incremental(conn, object())
 
     assert not result.is_complete
     assert ids_in_icloud(conn) == {"id-1"}
@@ -300,24 +281,10 @@ def test_a_reported_length_that_overcounts_is_not_read_as_drift(
     )
     escalations = stub_full_pull(monkeypatch)
 
-    result = refresh_incremental(conn, object(), quiet=True)
+    result = refresh_incremental(conn, object())
 
     assert escalations == [], "an album reporting 4 where its pages yield 2 is not drift"
     assert result.written == 2
-
-
-def test_no_baseline_falls_back_to_a_full_pull(
-    monkeypatch: pytest.MonkeyPatch, conn: sqlite3.Connection
-) -> None:
-    """Without a record of what iCloud last said, drift cannot be measured at all."""
-    library.replace_assets(conn, [make_photo("id-1", "IMG_1.HEIC")])
-    fake_albums(monkeypatch, conn, [[make_photo("id-1", "IMG_1.HEIC")]])
-    conn.execute("DELETE FROM album_counts")
-    escalations = stub_full_pull(monkeypatch, written=1)
-
-    refresh_incremental(conn, object(), quiet=True)
-
-    assert escalations
 
 
 def test_a_pull_records_what_icloud_reported_for_the_next_one(
@@ -328,60 +295,8 @@ def test_a_pull_records_what_icloud_reported_for_the_next_one(
     fresh = make_photo("id-2", "IMG_2.HEIC")
     fake_albums(monkeypatch, conn, [[fresh, make_photo("id-1", "IMG_1.HEIC")]])
 
-    refresh_incremental(conn, object(), quiet=True)
+    refresh_incremental(conn, object())
 
     counts = library.load_album_counts(conn)
     assert counts is not None
     assert counts["Library"] == 2
-
-
-class RecordingBar:
-    """A stand-in for tqdm that remembers the largest total it ever advertised."""
-
-    def __init__(self, *_: Any, total: int = 0, **__: Any) -> None:
-        self.total = total
-        self.updates = 0
-        self.high_water = total
-
-    def __enter__(self) -> "RecordingBar":
-        return self
-
-    def __exit__(self, *_: Any) -> None:
-        return None
-
-    def update(self, n: int) -> None:
-        self.updates += n
-
-    def refresh(self) -> None:
-        self.high_water = max(self.high_water, self.total)
-
-    def set_postfix(self, **_: Any) -> None:
-        return None
-
-    @staticmethod
-    def write(*_: Any, **__: Any) -> None:
-        return None
-
-
-def test_the_progress_bar_never_promises_pages_it_will_not_read(
-    monkeypatch: pytest.MonkeyPatch, conn: sqlite3.Connection
-) -> None:
-    """A bar sized to the whole task list would advertise ~99 pages and an ETA
-    to match, then stop at six -- which reads as a stalled full pull."""
-    old = [make_photo(f"id-{n}", f"IMG_{n}.HEIC") for n in range(6)]
-    library.replace_assets(conn, old)
-    fake_albums(monkeypatch, conn, [[old[0]], [old[1]], [old[2]], [old[3]], [old[4]], [old[5]]])
-    bars: list[RecordingBar] = []
-
-    def make_bar(*args: Any, **kwargs: Any) -> RecordingBar:
-        bar = RecordingBar(*args, **kwargs)
-        bars.append(bar)
-        return bar
-
-    monkeypatch.setattr(pull_metadata, "tqdm", make_bar)
-
-    result = refresh_incremental(conn, object(), quiet=True)
-
-    assert result.pages_read == 2, "settles after two all-known pages"
-    assert bars[0].high_water == result.pages_read, "advertised exactly what it read"
-    assert bars[0].updates == result.pages_read

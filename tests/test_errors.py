@@ -10,19 +10,19 @@ import pytest
 import typer
 
 import src.cli as cli
-import src.findmy.tracking as tracking
+import src.core.env as env
 from src.core.errors import MissingCredentialsError
 
 
 def test_require_credentials_raises_a_domain_error_unless_both_are_set(monkeypatch):
-    monkeypatch.setattr(tracking, "ICLOUD_USERNAME", "me@example.com")
-    monkeypatch.setattr(tracking, "ICLOUD_PASSWORD", "")
+    monkeypatch.setattr(env, "ICLOUD_USERNAME", "me@example.com")
+    monkeypatch.setattr(env, "ICLOUD_PASSWORD", "")
 
     with pytest.raises(MissingCredentialsError):
-        tracking.require_credentials()
+        env.require_credentials()
 
-    monkeypatch.setattr(tracking, "ICLOUD_PASSWORD", "hunter2")
-    assert tracking.require_credentials() == ("me@example.com", "hunter2")
+    monkeypatch.setattr(env, "ICLOUD_PASSWORD", "hunter2")
+    assert env.require_credentials() == ("me@example.com", "hunter2")
 
 
 def test_cli_main_translates_domain_errors(monkeypatch, capsys):

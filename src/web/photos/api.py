@@ -1,11 +1,7 @@
 """JSON and image routes over the photo library on the backup drive.
 
-Read-only apart from three routes: the mark, which records a decision about an
-asset; the refresh, which pulls from iCloud onto the drive; and the prune, which
-carries the marks out and is the only thing here that deletes anything.
-
-The library lives on removable storage, so every route opens its own connection
-and fails with 503 rather than 500 when the drive is not mounted.
+Writes are the mark, the refresh and the prune; the prune is the only route that deletes.
+Every route answers 503 rather than 500 when the drive is not mounted.
 """
 
 from __future__ import annotations
@@ -18,14 +14,14 @@ from pathlib import Path
 
 from flask import Blueprint
 from flask import abort
+from flask import current_app
 from flask import jsonify
 from flask import request
 from flask import send_file
 from flask.typing import ResponseReturnValue
 
-from icloud_photo_metadata import library
-from icloud_photo_metadata import queries
-from icloud_photo_metadata.backup import DEFAULT_DIR
+from src.photos import library
+from src.photos import queries
 from src.web.auth import require_write_token
 from src.web.photos.pruning import pruning
 from src.web.photos.schemas import parse_filters
@@ -40,26 +36,20 @@ from src.web.photos.thumbnails import thumbnail
 bp = Blueprint("photos_api", __name__, url_prefix="/api/photos")
 
 _MAX_PAGE = 240
+_A_YEAR_SECONDS = 365 * 24 * 60 * 60
 
 
-def _require_library() -> None:
-    """An unplugged drive is a state to explain, not a server error."""
-    if not library.exists(DEFAULT_DIR):
-        abort(503, description=f"No photo library at {DEFAULT_DIR}. Is the backup drive mounted?")
+def _drive() -> Path:
+    """The backup drive, aborting 503 when it is not mounted."""
+    directory: Path = current_app.config["PHOTOS_DIR"]
+    if not library.exists(directory):
+        abort(503, description=f"No photo library at {directory}. Is the backup drive mounted?")
+    return directory
 
 
 @contextmanager
 def _reading() -> Iterator[sqlite3.Connection]:
-    """Every route but the mark, which is why reads never dirty the drive."""
-    _require_library()
-    with library.reading(DEFAULT_DIR) as conn:
-        yield conn
-
-
-@contextmanager
-def _writing() -> Iterator[sqlite3.Connection]:
-    _require_library()
-    with library.library(DEFAULT_DIR) as conn:
+    with library.reading(_drive()) as conn:
         yield conn
 
 
@@ -67,7 +57,7 @@ def _writing() -> Iterator[sqlite3.Connection]:
 def list_assets() -> ResponseReturnValue:
     """One page of the gallery under the query string's filters."""
     filters = parse_filters()
-    limit = min(request.args.get("limit", default=120, type=int), _MAX_PAGE)
+    limit = min(max(request.args.get("limit", default=queries.DEFAULT_PAGE_SIZE, type=int), 1), _MAX_PAGE)
     offset = max(request.args.get("offset", default=0, type=int), 0)
     with _reading() as conn:
         page = queries.search(conn, filters, limit=limit, offset=offset)
@@ -92,12 +82,7 @@ def get_facets() -> ResponseReturnValue:
 
 @bp.get("/marks")
 def list_marks() -> ResponseReturnValue:
-    """Every decision still waiting on a prune, oldest first.
-
-    Not a filtered `/assets` page: the queue is a list of decisions, so it is
-    ordered by when each was made and carries no paging. A library with more
-    marks pending than fit in one dialog is one where the answer is to prune.
-    """
+    """Every decision still waiting on a prune, oldest first, unpaged."""
     with _reading() as conn:
         return jsonify({"marks": queries.pending_marks(conn)})
 
@@ -114,19 +99,10 @@ def get_asset(asset_id: str) -> ResponseReturnValue:
 
 @bp.put("/assets/<asset_id>/mark")
 def put_mark(asset_id: str) -> ResponseReturnValue:
-    """Flag an asset for deletion at one of `queries.MARKS`, or clear the flag.
-
-    Recorded only. `POST /prune` is what carries it out.
-
-    Deliberately does not answer with the library's totals. Recounting them
-    means scanning every asset off the drive, which is 18 ms when its pages are
-    cached and was measured at 3.7 s when they are not -- on the one route a
-    person clicks over and over. The page knows the mark it sent and the one it
-    replaced, which is the whole of what changed.
-    """
+    """Flag an asset for deletion, or clear the flag. `POST /prune` carries it out."""
     require_write_token()
     mark = parse_mark_payload()
-    with _writing() as conn:
+    with library.library(_drive()) as conn:
         if not queries.set_mark(conn, asset_id, mark):
             abort(404, description=f"No asset {asset_id}.")
     return jsonify({"id": asset_id, "mark": mark})
@@ -140,15 +116,10 @@ def get_refresh() -> ResponseReturnValue:
 
 @bp.post("/refresh")
 def post_refresh() -> ResponseReturnValue:
-    """Pull what iCloud has that the drive does not, in the background.
-
-    Answers as soon as the sync is under way; the run itself takes minutes, and
-    GET reports where it got to.
-    """
+    """Pull what iCloud has that the drive does not, in the background; GET reports progress."""
     require_write_token()
-    _require_library()
-    if not refresh.start(DEFAULT_DIR):
-        abort(409, description="A refresh is already running.")
+    if not refresh.start(_drive()):
+        abort(409, description="A refresh or prune is already running.")
     return jsonify(refresh.state()), 202
 
 
@@ -160,26 +131,17 @@ def get_prune() -> ResponseReturnValue:
 
 @bp.post("/prune")
 def post_prune() -> ResponseReturnValue:
-    """Delete what is marked, in the background.
-
-    Answers as soon as the prune is under way. What it will delete is decided
-    inside the run, from the marks as they stand then, so this route promises
-    nothing about which assets it took.
-    """
+    """Delete what is marked, in the background, deciding which marks pass inside the run."""
     require_write_token()
-    _require_library()
-    if not pruning.start(DEFAULT_DIR, parse_prune_payload()):
-        abort(409, description="A prune is already running.")
+    mark = parse_prune_payload()
+    if not pruning.start(_drive(), mark):
+        abort(409, description="A refresh or prune is already running.")
     return jsonify(pruning.state()), 202
 
 
 @bp.get("/assets/<asset_id>/image")
 def get_image(asset_id: str) -> ResponseReturnValue:
-    """A browser-renderable JPEG of the asset, at `size=grid` or `size=detail`.
-
-    A movie is served the poster frame ffmpeg takes from it, so every asset
-    the drive holds bytes for has a picture here.
-    """
+    """A browser-renderable JPEG of the asset at `size=grid` or `size=detail`; a movie's is a poster frame."""
     size = request.args.get("size", default="grid")
     if size not in SIZES:
         abort(400, description=f"Unknown size {size!r}; expected one of {sorted(SIZES)}.")
@@ -195,22 +157,14 @@ def get_image(asset_id: str) -> ResponseReturnValue:
         abort(404, description="The library claims a file the drive does not have.")
     except UnrenderableAsset:
         abort(415, description="That original is not an image this can render.")
-    # A backed-up original never changes, and a changed one is a new asset id,
-    # so a revalidation could only ever confirm what the browser already has.
-    response = send_file(rendered, mimetype="image/jpeg", max_age=31536000)
+    response = send_file(rendered, mimetype="image/jpeg", max_age=_A_YEAR_SECONDS)
     response.headers["Cache-Control"] += ", immutable"
     return response
 
 
 @bp.get("/assets/<asset_id>/video")
 def get_video(asset_id: str) -> ResponseReturnValue:
-    """The movie's own bytes, straight off the drive, for a `<video>` to play.
-
-    Unlike the image route this converts nothing: a .MOV off an iPhone is
-    H.264 or HEVC in a container every current browser plays, and re-encoding
-    a 200 MB clip on request is not something a page can wait for. `conditional`
-    is what makes Range work, and without Range Safari will not play at all.
-    """
+    """The movie's own bytes, straight off the drive, with Range support so Safari can play it."""
     with _reading() as conn:
         asset = queries.get_asset(conn, asset_id)
     if asset is None:
@@ -224,29 +178,20 @@ def get_video(asset_id: str) -> ResponseReturnValue:
     if not original.exists():
         abort(404, description="The library claims a file the drive does not have.")
     mimetype = mimetypes.guess_type(original.name)[0] or "application/octet-stream"
-    # Same immutability as a thumbnail: a backed-up original never changes.
-    response = send_file(original, mimetype=mimetype, conditional=True, max_age=31536000)
+    response = send_file(original, mimetype=mimetype, conditional=True, max_age=_A_YEAR_SECONDS)
     response.headers["Cache-Control"] += ", immutable"
     return response
 
 
 def _playable(asset: dict[str, object]) -> bool:
-    """Whether this asset is a movie a `<video>` can be pointed at.
-
-    Suffix, not `item_type`: Apple files animated GIF, WEBP and AVIF as movies
-    too, and those are stills as far as the browser and the image route are
-    concerned. Says nothing about whether the bytes are on the drive.
-    """
+    """Whether a `<video>` can play this asset, by suffix: Apple files animated stills as movies too."""
     return Path(str(asset["filename"])).suffix.lower() in VIDEO_SUFFIXES
 
 
 def _safe_original(relative_path: str) -> Path:
-    """Resolve a library path against the drive, refusing anything outside it.
-
-    The path comes from the database rather than the request, but a route that
-    turns text into a filesystem read is worth closing off regardless.
-    """
-    resolved = (DEFAULT_DIR / relative_path).resolve()
-    if not resolved.is_relative_to(DEFAULT_DIR.resolve()):
+    """Resolve a library path against the drive, refusing anything outside it."""
+    directory: Path = current_app.config["PHOTOS_DIR"]
+    resolved = (directory / relative_path).resolve()
+    if not resolved.is_relative_to(directory.resolve()):
         abort(404, description="That path is not on the backup drive.")
     return resolved

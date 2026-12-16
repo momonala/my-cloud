@@ -1,21 +1,15 @@
 """The only module that knows how pyicloud and Apple's CloudKit payloads work.
 
-Quarantined on purpose. Reading photo metadata means leaning on pyicloud
-internals -- the offset-paging call behind album iteration, raw CKRecord
-fields, and the `mediaMetaDataEnc` EXIF blob pyicloud never decodes -- and a
-patch release of a reverse-engineered library can move any of it. The rest of
-the tool sees `PhotoMetadata` and nothing else.
-
-Credentials and the session cookie jar are shared with the main Find My app, so
-a session already trusted by `uv run mycloud devices` needs no second 2FA prompt.
+It leans on pyicloud internals (offset paging, raw CKRecord fields, the undecoded
+`mediaMetaDataEnc` EXIF blob) that a patch release can move; the rest of the
+package sees `PhotoMetadata` only.
 """
 
 from __future__ import annotations
 
 import base64
-import os
+import logging
 import plistlib
-import sys
 import threading
 import time
 from collections.abc import Callable
@@ -28,9 +22,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import typer
-from dotenv import load_dotenv
 from pyicloud import PyiCloudService
+from pyicloud.exceptions import PyiCloudFailedLoginException
 from pyicloud.services.photos_cloudkit.constants import DirectionEnum
 from pyicloud.services.photos_cloudkit.constants import SmartAlbumEnum
 from pyicloud.services.photos_cloudkit.mappers import decode_encrypted_text
@@ -39,32 +32,24 @@ from pyicloud.services.photos_cloudkit.materialize import build_xmp_metadata
 from pyicloud.services.photos_cloudkit.models import CKZoneIDReq
 from pyicloud.services.photos_cloudkit.service import PhotoAsset
 
-from icloud_photo_metadata.models import GpsFix
-from icloud_photo_metadata.models import PhotoMetadata
-from icloud_photo_metadata.models import StoredResource
+from src.core.env import require_credentials
+from src.core.errors import InteractiveAuthRequiredError
+from src.core.errors import LoginFailedError
 from src.core.icloud_session import harden
+from src.core.paths import SESSION_DIR
+from src.photos.models import GpsFix
+from src.photos.models import PhotoMetadata
+from src.photos.models import StoredResource
 
-_REPO_ROOT = Path(__file__).resolve().parent.parent
-_ENV_FILE = _REPO_ROOT / ".env"
-# Mirrors src/core/paths.py's SESSION_DIR rather than importing it, so this tool
-# stays independent of the app it borrows credentials from. `harden` is the one
-# exception: it locks that shared directory, and two independent copies of a
-# lock would not be one.
-_SESSION_DIR = _REPO_ROOT / ".icloud_session"
+logger = logging.getLogger(__name__)
 
 LIBRARY_ALBUM = SmartAlbumEnum.ALL_PHOTOS.value
+HIDDEN_ALBUM = SmartAlbumEnum.HIDDEN.value
+TRASH_ALBUM = SmartAlbumEnum.RECENTLY_DELETED.value
 
-# The main library listing omits Hidden and Recently Deleted, but Apple bills
-# for both, so all three are needed to reconcile with reported storage usage.
-SOURCE_ALBUMS = (
-    LIBRARY_ALBUM,
-    SmartAlbumEnum.HIDDEN.value,
-    SmartAlbumEnum.RECENTLY_DELETED.value,
-)
-
-# One page or so between them, so a pull can afford to re-read them end to end
-# and be certain of their membership.
-SMALL_ALBUMS = tuple(name for name in SOURCE_ALBUMS if name != LIBRARY_ALBUM)
+# Apple bills for Hidden and Recently Deleted too, and the Library listing omits both.
+SOURCE_ALBUMS = (LIBRARY_ALBUM, HIDDEN_ALBUM, TRASH_ALBUM)
+SMALL_ALBUMS = (HIDDEN_ALBUM, TRASH_ALBUM)
 
 # Every request through pyicloud's session rewrites the cookie jar and the
 # session JSON with a truncating open(), so two concurrent requests can
@@ -75,6 +60,7 @@ _SESSION_LOCK = threading.Lock()
 _MAX_RETRIES = 3
 _RETRY_BACKOFF_SECONDS = 2.0
 _DOWNLOAD_CHUNK_BYTES = 1 << 20
+_DOWNLOAD_TIMEOUT_SECONDS = (10.0, 60.0)
 
 
 class PageFetchError(Exception):
@@ -93,6 +79,10 @@ class DeleteFailed(Exception):
     """iCloud refused to delete an asset."""
 
 
+class AlbumMissing(LookupError):
+    """iCloud no longer lists an album a pull depends on."""
+
+
 @dataclass(frozen=True)
 class PageTask:
     """One page of one album -- the unit of work a pull is split into."""
@@ -104,34 +94,32 @@ class PageTask:
 
 
 def authenticate() -> PyiCloudService:
-    """Return an authenticated iCloud session, reusing the app's cookie jar.
+    """Open an iCloud session on the trusted cookie jar `mycloud devices` maintains. Never prompts.
 
     Raises:
-        typer.Exit: If credentials are missing, 2FA is rejected, or Apple wants
-            a code and there is no terminal to prompt on.
+        MissingCredentialsError, LoginFailedError.
+        InteractiveAuthRequiredError: If Apple wants a 2FA code.
     """
-    load_dotenv(_ENV_FILE)
-    username = os.environ.get("ICLOUD_USERNAME", "")
-    password = os.environ.get("ICLOUD_PASSWORD", "")
-    if not username or not password:
-        typer.echo(f"Set ICLOUD_USERNAME and ICLOUD_PASSWORD in {_ENV_FILE}.", err=True)
-        raise typer.Exit(1)
-
-    _SESSION_DIR.mkdir(parents=True, exist_ok=True)
+    username, password = require_credentials()
+    SESSION_DIR.mkdir(parents=True, exist_ok=True)
     harden()
-    api = PyiCloudService(username, password, cookie_directory=str(_SESSION_DIR))
-
+    try:
+        api = PyiCloudService(username, password, cookie_directory=str(SESSION_DIR), accept_terms=True)
+    except PyiCloudFailedLoginException as error:
+        raise LoginFailedError(f"Login failed: {error}") from error
     if api.requires_2fa:
-        if not sys.stdin.isatty():
-            typer.echo("Apple wants a 2FA code but there is no terminal to prompt on.", err=True)
-            raise typer.Exit(1)
-        if not api.validate_2fa_code(typer.prompt("Enter the 2FA code sent to your trusted device")):
-            typer.echo("2FA code was not accepted.", err=True)
-            raise typer.Exit(1)
-        if not api.is_trusted_session:
-            api.trust_session()
-
+        raise InteractiveAuthRequiredError(
+            "Apple wants a 2FA code. Run `uv run mycloud devices` in a terminal to sign in, then retry."
+        )
     return api
+
+
+def _album(api: PyiCloudService, album_name: str) -> Any:
+    """Raises AlbumMissing rather than letting a pull read an absent album as an empty one."""
+    album = api.photos.albums.get(album_name)
+    if album is None:
+        raise AlbumMissing(f"iCloud no longer lists the album {album_name!r}")
+    return album
 
 
 def build_page_tasks(api: PyiCloudService, albums: Iterable[str] = SOURCE_ALBUMS) -> list[PageTask]:
@@ -141,13 +129,9 @@ def build_page_tasks(api: PyiCloudService, albums: Iterable[str] = SOURCE_ALBUMS
     newest to oldest -- which is what lets a caller walk only the front of it.
     See `find_assets` for why the direction works out that way.
     """
-    container = api.photos.albums
     tasks: list[PageTask] = []
     for album_name in albums:
-        album = container.get(album_name)
-        if album is None:
-            typer.echo(f"Album {album_name!r} not found, skipping.", err=True)
-            continue
+        album = _album(api, album_name)
         tasks.extend(
             PageTask(album=album, album_name=album_name, offset=offset, page_size=album.page_size)
             for offset in range(0, len(album), album.page_size)
@@ -155,22 +139,13 @@ def build_page_tasks(api: PyiCloudService, albums: Iterable[str] = SOURCE_ALBUMS
     return tasks
 
 
-def album_length(api: PyiCloudService, album_name: str) -> int | None:
-    """How many assets iCloud reports in an album, or None if it is gone.
-
-    One count query rather than a crawl, which is what makes it affordable as a
-    check on a pull that deliberately read only part of the album.
-    """
-    album = api.photos.albums.get(album_name)
-    return None if album is None else len(album)
+def album_length(api: PyiCloudService, album_name: str) -> int:
+    """How many assets iCloud reports in an album, from a count query rather than a crawl."""
+    return len(_album(api, album_name))
 
 
 def fetch_page(task: PageTask) -> list[PhotoMetadata]:
     """Fetch and flatten one page of photo metadata.
-
-    Pages are addressed by absolute offset rather than a cursor, so callers can
-    fetch several concurrently over one session without stepping on each
-    other's place in the sequence.
 
     Raises:
         PageFetchError: If the query still fails after `_MAX_RETRIES` attempts.
@@ -179,8 +154,6 @@ def fetch_page(task: PageTask) -> list[PhotoMetadata]:
         page = _read_page(task.album, task.offset, task.page_size)
     except Exception as error:
         raise PageFetchError(f"{task.album_name} offset {task.offset}: {error}") from error
-    # Outside the retry: a record that will not decode is a bug to see, not a
-    # transient failure to paper over with three more attempts.
     return [_to_metadata(photo, task.album_name) for photo in page]
 
 
@@ -189,33 +162,27 @@ def find_assets(
     wanted_ids: AbstractSet[str],
     albums: Iterable[str],
     *,
-    on_page: Callable[[str, int], None] | None = None,
-    resume_from: Mapping[str, int] | None = None,
+    on_page: Callable[[str, int], None],
+    resume_from: Mapping[str, int],
 ) -> Iterator[Any]:
-    """Yield the raw pyicloud assets for `wanted_ids`, stopping once all are found.
-
-    `fetch_page` returns plain metadata; downloading needs the live asset
-    object, whose signed URLs are short-lived and cannot be cached.
+    """Yield the live pyicloud assets for `wanted_ids`, stopping once all are found.
 
     Rank 0 is the album's *newest* asset and ASCENDING reads forward from
     there, so this walks newest to oldest. Do not "fix" it to DESCENDING,
     which reads backwards from a rank and would reach recent assets last.
-
-    `album._get_photo(id)` is not the better answer it looks like: on a miss it
-    iterates the whole album, so N stale ids cost N full crawls.
+    `album._get_photo(id)` crawls the whole album on a miss, so it is no shortcut.
 
     Args:
         on_page: Given the album name and the offset just past each page read.
-            Both a progress signal and the bookmark `resume_from` takes.
-        resume_from: Per album, the offset to start at, so a caller that
-            stopped mid-crawl does not repay for the walk it already did.
+        resume_from: Per album, the offset to start at.
     """
     remaining = set(wanted_ids)
+    albums_by_name = api.photos.albums
     for album_name in albums:
-        album = api.photos.albums.get(album_name)
+        album = albums_by_name.get(album_name)
         if album is None:
             continue
-        start = (resume_from or {}).get(album_name, 0)
+        start = resume_from.get(album_name, 0)
         for offset in range(start, len(album), album.page_size):
             page = _read_page(album, offset, album.page_size)
             for asset in page:
@@ -225,54 +192,51 @@ def find_assets(
                 yield asset
                 if not remaining:
                     return
-            if on_page is not None:
-                on_page(album_name, offset + album.page_size)
+            on_page(album_name, offset + album.page_size)
 
 
-def _read_page(album: Any, offset: int, page_size: int) -> list[Any]:
-    """One page of an album, fetched with the session to itself.
+def _retrying[T](request: Callable[[], T]) -> T:
+    """Run one request with the session to itself, retrying any failure.
 
-    Retried on any failure: Apple resets long-lived connections mid-crawl, and
-    a page dropped that way costs one more request rather than the walk so far.
+    Apple resets long-lived connections mid-crawl, and pyicloud surfaces that as
+    whatever the transport raised, so no narrower exception is worth catching.
     """
     for attempt in range(1, _MAX_RETRIES + 1):
         try:
             with _SESSION_LOCK:
-                return list(album._get_photos_at(offset, DirectionEnum.ASCENDING, page_size))
-        except Exception:  # noqa: BLE001 -- reverse-engineered API, any failure is worth a retry
+                return request()
+        except Exception:  # noqa: BLE001
             if attempt == _MAX_RETRIES:
                 raise
             time.sleep(_RETRY_BACKOFF_SECONDS * attempt)
     raise AssertionError("unreachable")
 
 
-def fetch_asset(api: PyiCloudService, asset_id: str, album_name: str = LIBRARY_ALBUM) -> Any:
-    """The live pyicloud asset behind one id, fetched by record name.
+def _read_page(album: Any, offset: int, page_size: int) -> list[Any]:
+    return _retrying(lambda: list(album._get_photos_at(offset, DirectionEnum.ASCENDING, page_size)))
 
-    `find_assets` pages an album to reach an asset, which is right when a run
-    wants most of the library and ruinous when it wants three photos: an id from
-    2018 costs a walk through everything newer. This asks CloudKit for the
-    record itself, which is one request regardless of age -- 0.3s against the
-    five minutes `album._get_photo` takes, because that falls back to crawling
-    the album whenever its indexed lookup misses, which for a smart album is
-    always.
 
-    `album_name` only resolves the zone, which every smart album shares, so a
-    stale one costs nothing.
+def fetch_asset(api: PyiCloudService, asset_id: str) -> Any:
+    """The live pyicloud asset behind one id, by record name: one request whatever its age.
 
     Raises:
         AssetNotFound: If CloudKit returns no `CPLAsset` under that id.
+        AlbumMissing: If the Library album, whose zone every asset shares, is gone.
     """
-    album = api.photos.albums.get(album_name)
-    if album is None:
-        raise AssetNotFound(f"iCloud has no album {album_name!r} to look {asset_id} up in")
+    photos = api.photos
+    album = _album(api, LIBRARY_ALBUM)
     zone = CKZoneIDReq(**album._library.zone_id)
-    asset_record = _lookup_one(api, asset_id, zone, record_type="CPLAsset")
+    asset_record = _lookup_one(photos, asset_id, zone, record_type="CPLAsset")
     master_id = _reference_name(record_field_value(asset_record, "masterRef"))
     if master_id is None:
         raise AssetNotFound(f"the CPLAsset for {asset_id} names no master record")
-    master_record = _lookup_one(api, master_id, zone, record_type="CPLMaster")
+    master_record = _lookup_one(photos, master_id, zone, record_type="CPLMaster")
     return PhotoAsset(album._library.service, master_record, asset_record)
+
+
+def is_in_trash(asset: Any) -> bool:
+    """Whether a live asset has been deleted and sits in Recently Deleted."""
+    return bool(record_field_value(asset._asset_record, "isDeleted"))
 
 
 def _reference_name(reference: Any) -> str | None:
@@ -286,22 +250,13 @@ def _reference_name(reference: Any) -> str | None:
     return getattr(reference, "recordName", None)
 
 
-def _lookup_one(api: PyiCloudService, record_name: str, zone: CKZoneIDReq, *, record_type: str) -> Any:
-    """One CloudKit record by name, retried the way a page read is.
+def _lookup_one(photos: Any, record_name: str, zone: CKZoneIDReq, *, record_type: str) -> Any:
+    """One CloudKit record by name.
 
     Raises:
         AssetNotFound: If nothing of that type comes back.
     """
-    for attempt in range(1, _MAX_RETRIES + 1):
-        try:
-            with _SESSION_LOCK:
-                response = api.photos._private_client.lookup(record_names=[record_name], zone_id=zone)
-            break
-        except Exception:  # noqa: BLE001 -- reverse-engineered API, any failure is worth a retry
-            if attempt == _MAX_RETRIES:
-                raise
-            time.sleep(_RETRY_BACKOFF_SECONDS * attempt)
-
+    response = _retrying(lambda: photos._private_client.lookup(record_names=[record_name], zone_id=zone))
     for record in response.records:
         if record.recordType == record_type:
             return record
@@ -309,10 +264,7 @@ def _lookup_one(api: PyiCloudService, record_name: str, zone: CKZoneIDReq, *, re
 
 
 def delete_asset(asset: Any) -> None:
-    """Move one asset to Recently Deleted, as the Photos app's delete does.
-
-    Not a purge: Apple holds it for 30 days, and a pull that sees it there files
-    it under Recently Deleted rather than losing it.
+    """Move one asset to Recently Deleted, where Apple holds it for 30 days.
 
     Raises:
         DeleteFailed: If iCloud does not accept the change.
@@ -320,21 +272,15 @@ def delete_asset(asset: Any) -> None:
     try:
         with _SESSION_LOCK:
             asset.delete()
-    except Exception as error:  # noqa: BLE001 -- reverse-engineered API, any failure reads the same
+    except Exception as error:  # noqa: BLE001
         raise DeleteFailed(f"{asset.id}: {error}") from error
 
 
-def download_original(
-    api: PyiCloudService, asset: Any, destination: Path, *, version: str = "original"
-) -> int:
-    """Stream one of an asset's stored files to `destination`, returning bytes written.
-
-    `.part` then rename, so an interrupted run never leaves a truncated file
-    that looks complete to the next one.
+def download_resource(api: PyiCloudService, asset: Any, destination: Path, *, version: str) -> int:
+    """Stream one of an asset's stored files to `destination` via a `.part` file, returning bytes written.
 
     Args:
-        version: Which stored resource to fetch. `original_video` is a Live
-            Photo's motion clip; movie assets have no such resource.
+        version: Which stored resource: `original`, or `original_video` for a Live Photo's clip.
 
     Raises:
         DownloadError: If the asset exposes no such resource, or the stream fails.
@@ -347,7 +293,7 @@ def download_original(
     written = 0
     try:
         with _SESSION_LOCK:
-            response = api.photos.session.get(url, stream=True)
+            response = api.session.get(url, stream=True, timeout=_DOWNLOAD_TIMEOUT_SECONDS)
         with response:
             response.raise_for_status()
             with partial.open("wb") as handle:
@@ -363,11 +309,7 @@ def download_original(
 
 
 def _to_metadata(photo: Any, source_album: str) -> PhotoMetadata:
-    """Build a `PhotoMetadata` from an already-fetched pair of CloudKit records.
-
-    Issues no request and touches no image bytes: the page query returned both
-    records whole and every field is decoded out of them.
-    """
+    """Build a `PhotoMetadata` from an already-fetched pair of CloudKit records, issuing no request."""
     master, asset = photo._master_record, photo._asset_record
     resources = {
         key: StoredResource(
@@ -426,7 +368,7 @@ def _to_metadata(photo: Any, source_album: str) -> PhotoMetadata:
 def _duration_seconds(asset: Any) -> float | None:
     """Apple reports duration in milliseconds."""
     raw = record_field_value(asset, "duration")
-    return raw / 1000 if raw else None
+    return raw / 1000 if raw is not None else None
 
 
 def _gps_fix(xmp: Any) -> GpsFix | None:
@@ -443,11 +385,7 @@ def _gps_fix(xmp: Any) -> GpsFix | None:
 
 
 def _decode_exif(master: Any) -> dict[str, Any] | None:
-    """Decode `mediaMetaDataEnc`, the binary-plist EXIF/TIFF/GPS dump.
-
-    pyicloud never touches this field, yet it is the richest on the record:
-    camera make and model, lens, exposure, ISO, GPS heading.
-    """
+    """Decode `mediaMetaDataEnc`, the binary-plist EXIF/TIFF/GPS dump pyicloud leaves encoded."""
     value = record_field_value(master, "mediaMetaDataEnc")
     if not value:
         return None
@@ -455,16 +393,23 @@ def _decode_exif(master: Any) -> dict[str, Any] | None:
     try:
         parsed = plistlib.loads(raw)
     except plistlib.InvalidFileException:
+        logger.warning(
+            "%s: mediaMetaDataEnc is not a plist; storing no EXIF.", getattr(master, "recordName", "?")
+        )
         return None
-    return _json_safe(parsed) if isinstance(parsed, dict) else None
+    if not isinstance(parsed, dict):
+        logger.warning(
+            "%s: mediaMetaDataEnc is not a dict; storing no EXIF.", getattr(master, "recordName", "?")
+        )
+        return None
+    return _json_safe(parsed)
 
 
 def _json_safe(value: Any) -> Any:
     """Coerce a decoded plist value into JSON-serializable types.
 
     Raises:
-        TypeError: On a type never yet seen out of a Photos plist. A loud
-            failure naming the type beats a silently stringified field.
+        TypeError: On a type never yet seen out of a Photos plist.
     """
     if value is None or isinstance(value, str | int | float | bool):
         return value

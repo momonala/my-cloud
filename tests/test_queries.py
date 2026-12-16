@@ -12,11 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from icloud_photo_metadata import library
-from icloud_photo_metadata import queries
-from icloud_photo_metadata.library import BackedUpFile
-from icloud_photo_metadata.queries import Filters
+from src.photos import library
+from src.photos import queries
+from src.photos.library import BackedUpFile
+from src.photos.queries import Filters
 from tests.icloud_factories import make_photo
+from tests.icloud_factories import pull
 
 
 @pytest.fixture
@@ -40,14 +41,14 @@ def stock(conn: sqlite3.Connection) -> None:
             make_photo(
                 "clip",
                 "IMG_3.MOV",
-                size=9_000,
+                size=2_000,
                 item_type="movie",
                 captured_at=datetime(2024, 3, 1, tzinfo=UTC),
             ),
             make_photo(
                 "hidden",
                 "IMG_4.HEIC",
-                size=2_000,
+                size=9_000,
                 album="Hidden",
                 captured_at=datetime(2024, 1, 1, tzinfo=UTC),
             ),
@@ -82,7 +83,7 @@ def test_the_unfiltered_gallery_is_every_asset_newest_first(conn: sqlite3.Connec
         (Filters(min_bytes=5_000_000), ["still-2024"]),
         (Filters(min_duration=10), ["clip"]),
         (Filters(max_duration=10), []),
-        (Filters(sort="largest"), ["still-2024", "clip", "hidden", "still-2023"]),
+        (Filters(sort="largest"), ["still-2024", "hidden", "clip", "still-2023"]),
         (Filters(sort="oldest"), ["still-2023", "hidden", "clip", "still-2024"]),
     ],
     ids=lambda value: getattr(value, "sort", None) if isinstance(value, Filters) else "",
@@ -103,8 +104,7 @@ def test_an_unknown_sort_is_refused_rather_than_interpolated(conn: sqlite3.Conne
 
 def test_a_freed_asset_is_filterable_apart_from_a_live_one(conn: sqlite3.Connection) -> None:
     """Assets this drive is the only copy of are worth seeing on their own."""
-    library.replace_assets(conn, [make_photo("live", "IMG_1.HEIC")])
-    library.restore_assets(conn, [make_photo("freed", "IMG_2.HEIC")])
+    pull(conn, [make_photo("live", "IMG_1.HEIC")], gone=[make_photo("freed", "IMG_2.HEIC")])
     # The drive is what a freed asset has left, so the file is the whole reason
     # it still shows at all.
     library.record_files(
@@ -125,8 +125,7 @@ def test_an_asset_left_in_neither_place_is_not_a_tile(conn: sqlite3.Connection) 
     every filter -- there is nothing to show in the slot and nothing to do with
     it. `get_asset` still answers, because the row is the record it existed.
     """
-    library.replace_assets(conn, [make_photo("live", "IMG_1.HEIC")])
-    library.restore_assets(conn, [make_photo("pruned", "IMG_2.HEIC")])
+    pull(conn, [make_photo("live", "IMG_1.HEIC")], gone=[make_photo("pruned", "IMG_2.HEIC")])
 
     assert ids(conn, Filters()) == ["live"]
     assert ids(conn, Filters(in_icloud=False)) == []
@@ -170,7 +169,7 @@ def test_a_page_tallies_the_bytes_behind_every_match_not_just_its_rows(
     large = queries.search(conn, Filters(min_bytes=5_000), limit=1)
 
     assert (whole.total, whole.total_bytes) == (4, 6_012_000)
-    assert (movies.total, movies.total_bytes) == (1, 9_000)
+    assert (movies.total, movies.total_bytes) == (1, 2_000)
     assert (large.total, large.total_bytes) == (2, 6_009_000)
 
 
@@ -246,7 +245,7 @@ def test_marking_an_asset_the_library_does_not_know_writes_nothing(conn: sqlite3
 def test_an_unknown_mark_is_refused(conn: sqlite3.Connection) -> None:
     stock(conn)
 
-    with pytest.raises(ValueError, match="unknown mark"):
+    with pytest.raises(sqlite3.IntegrityError):
         queries.set_mark(conn, "clip", "burn")
 
 
@@ -256,8 +255,11 @@ def test_totals_count_icloud_and_the_drive_apart(conn: sqlite3.Connection) -> No
     The drive's bytes are the file's own, not the size iCloud reports for the
     original, so the two figures are not a split of one number.
     """
-    library.replace_assets(conn, [make_photo("both", "IMG_1.HEIC", size=6_000_000)])
-    library.restore_assets(conn, [make_photo("drive-only", "IMG_2.HEIC", size=2_000)])
+    pull(
+        conn,
+        [make_photo("both", "IMG_1.HEIC", size=6_000_000)],
+        gone=[make_photo("drive-only", "IMG_2.HEIC", size=2_000)],
+    )
     for asset_id, path in (("both", "2024/IMG_1.HEIC"), ("drive-only", "2024/IMG_2.HEIC")):
         library.record_files(
             conn, asset_id, [BackedUpFile(library.ORIGINAL, path, 500, "hash")], recorded_as="downloaded"

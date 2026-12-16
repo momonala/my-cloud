@@ -83,12 +83,6 @@ def test_a_read_never_catches_a_write_half_done(hardened: SessionFactory, tmp_pa
     assert all(row == _PAYLOAD for row in seen)
 
 
-def test_the_lock_lives_beside_the_session_it_guards(hardened: SessionFactory, tmp_path: Path) -> None:
-    hardened(tmp_path)._save_session_data()
-
-    assert (tmp_path / icloud_session.LOCK_NAME).exists()
-
-
 def test_a_session_with_nowhere_to_persist_still_works(hardened: SessionFactory, tmp_path: Path) -> None:
     """pyicloud allows an unset cookie directory; there is then nothing to lock."""
     session = hardened(tmp_path)

@@ -55,13 +55,32 @@ const MARK_NAMES = { icloud: "iCloud", drive: "Local", everywhere: "Local + iClo
 
 // What each mark means, in the order the confirmation lists them.
 const MARK_LINES = [
-  ["marked_icloud", "from iCloud, keeping the copy on this drive"],
-  ["marked_drive", "from this drive, keeping the copy in iCloud"],
-  ["marked_everywhere", "from iCloud and from this drive"],
+  ["icloud", "from iCloud, keeping the copy on this drive"],
+  ["drive", "from this drive, keeping the copy in iCloud"],
+  ["everywhere", "from iCloud and from this drive"],
 ];
 
 let nextOffset = null;
 let inFlight = null;
+// The confirmation's marks; null until `/marks` has answered.
+let queued = null;
+
+// A modal dialog covers the page's banner, so an error raised while one is open
+// is shown inside it.
+function reportError(message) {
+  const dialog = [pruneConfirm, detail].find((item) => item.open);
+  if (!dialog) {
+    showError(message);
+    return;
+  }
+  const slot = dialog.querySelector(".dialog-error");
+  slot.textContent = message;
+  slot.hidden = false;
+}
+
+function clearDialogError(dialog) {
+  dialog.querySelector(".dialog-error").hidden = true;
+}
 
 function formatDuration(seconds) {
   if (!seconds) return null;
@@ -425,11 +444,11 @@ function showDetailImage(asset) {
   image.hidden = !showImage;
   image.alt = asset.filename;
   figure.classList.toggle("is-pending", showImage);
-  image.addEventListener("load", () => {
+  image.onload = () => {
     figure.classList.remove("is-pending");
     image.classList.add("is-loaded");
-  }, { once: true });
-  image.addEventListener("error", () => figure.classList.remove("is-pending"), { once: true });
+  };
+  image.onerror = () => figure.classList.remove("is-pending");
   image.src = showImage ? `/api/photos/assets/${encodeURIComponent(asset.id)}/image?size=detail` : "";
 }
 
@@ -451,10 +470,10 @@ function showDetailVideo(asset) {
     video.load();
     return;
   }
-  video.addEventListener("error", () => {
+  video.onerror = () => {
     video.hidden = true;
     failed.hidden = false;
-  }, { once: true });
+  };
   const assetUrl = `/api/photos/assets/${encodeURIComponent(asset.id)}`;
   video.poster = `${assetUrl}/image?size=detail`;
   video.src = `${assetUrl}/video`;
@@ -469,7 +488,8 @@ async function openDetail(assetId) {
     document.getElementById("detail-title").textContent = asset.filename;
     renderMeta(asset);
 
-    showMarks(detailMarks, asset.id, asset.mark);
+    showMarks(detailMarks, asset.id, asset.mark, asset.original_bytes);
+    clearDialogError(detail);
     detail.showModal();
     document.getElementById("detail-meta").scrollTop = 0;
   } catch (error) {
@@ -488,10 +508,11 @@ function markGroups(assetId) {
   return [...document.querySelectorAll(`.detail-marks[data-id="${CSS.escape(assetId)}"]`)];
 }
 
-function showMarks(group, assetId, mark) {
+function showMarks(group, assetId, mark, bytes) {
   const on = MARK_TARGETS[mark] ?? [];
   group.dataset.id = assetId;
   group.dataset.mark = mark ?? "";
+  group.dataset.bytes = String(bytes ?? 0);
   [...group.querySelectorAll(".detail-mark")].forEach((button) =>
     button.setAttribute("aria-pressed", String(on.includes(button.dataset.target))),
   );
@@ -503,19 +524,16 @@ function nextMark(mark, target) {
   const wanted = new Set(MARK_TARGETS[mark] ?? []);
   if (wanted.has(target)) wanted.delete(target);
   else wanted.add(target);
-  return Object.keys(MARK_TARGETS).find((name) => sameTargets(MARK_TARGETS[name], [...wanted])) ?? null;
-}
-
-function sameTargets(a, b) {
-  return a.length === b.length && a.every((target) => b.includes(target));
+  if (wanted.size === 2) return "everywhere";
+  return [...wanted][0] ?? null;
 }
 
 async function setMark(button) {
   const group = button.closest(".detail-marks");
   const assetId = group.dataset.id;
+  const bytes = Number(group.dataset.bytes);
   const was = group.dataset.mark || null;
   const mark = nextMark(was, button.dataset.target);
-  if (mark === was) return;
   const buttons = [...document.querySelectorAll(".detail-mark")];
   buttons.forEach((item) => { item.disabled = true; });
   try {
@@ -525,17 +543,16 @@ async function setMark(button) {
       body: JSON.stringify({ mark }),
     });
     clearError();
-    markGroups(assetId).forEach((item) => showMarks(item, assetId, mark));
+    markGroups(assetId).forEach((item) => showMarks(item, assetId, mark, bytes));
     const card = grid.querySelector(`[data-id="${CSS.escape(assetId)}"]`);
     // Set the value rather than toggling the attribute: an empty attribute
     // would not match the `[data-mark]` levels the outline hangs off.
     if (mark) card?.setAttribute("data-mark", mark);
     else card?.removeAttribute("data-mark");
-    countMark(was, mark);
-    // An unmarked asset is no longer queued, so its row goes with the mark.
-    if (!mark) dropQueueRow(assetId);
+    countMark(was, mark, bytes);
+    requeue(assetId, mark);
   } catch (error) {
-    showError(error.message);
+    reportError(error.message);
   } finally {
     buttons.forEach((item) => { item.disabled = false; });
   }
@@ -544,14 +561,19 @@ async function setMark(button) {
 // Move the header's counts by the one mark that changed. The server could
 // recount, but that is a scan of the whole library off a USB disk on a button
 // somebody clicks over and over; this is the same arithmetic without the wait.
-function countMark(was, now) {
-  if (was === now) return;
+function countMark(was, now, bytes) {
   const totals = { ...lastTotals };
-  if (was) totals[`marked_${was}`] -= 1;
-  if (now) totals[`marked_${now}`] += 1;
-  totals.marked += (now ? 1 : 0) - (was ? 1 : 0);
+  if (was) {
+    totals[`marked_${was}`] -= 1;
+    totals.marked -= 1;
+    totals.marked_bytes -= bytes;
+  }
+  if (now) {
+    totals[`marked_${now}`] += 1;
+    totals.marked += 1;
+    totals.marked_bytes += bytes;
+  }
   showTotals(totals);
-  if (pruneConfirm.open) showPruneLines();
 }
 
 // The last totals the server gave, kept up to date here as marks change: the
@@ -599,40 +621,49 @@ function showTotals(totals) {
 }
 
 
-// The counts go up first and the queue is filled behind them: the list is one
-// request off the drive, and the dialog has something to say meanwhile.
-function askToPrune() {
-  showPruneLines();
+async function askToPrune() {
+  queued = null;
+  queue.replaceChildren();
+  queueEmpty.hidden = true;
+  showPruneSummary();
+  clearDialogError(pruneConfirm);
   pruneConfirm.showModal();
-  showQueue();
+  try {
+    const { marks } = await fetchJson("/api/photos/marks");
+    queued = marks;
+    queue.replaceChildren(...marks.map(queueRow));
+    queueEmpty.hidden = marks.length > 0;
+    showPruneSummary();
+  } catch (error) {
+    reportError(error.message);
+  }
 }
 
-// Re-read from `lastTotals` rather than rendered once, because adjusting a row
-// moves these while the dialog is open: the button must not offer to delete a
-// count that is no longer true.
-function showPruneLines() {
+function showPruneSummary() {
+  const marks = queued ?? [];
+  const counts = Object.groupBy(marks, (item) => item.mark);
   document.getElementById("prune-confirm-lines").replaceChildren(
-    ...MARK_LINES.filter(([key]) => lastTotals[key]).map(([key, wording]) => {
+    ...MARK_LINES.filter(([mark]) => counts[mark]).map(([mark, wording]) => {
       const line = document.createElement("li");
-      line.textContent = `${lastTotals[key].toLocaleString()} ${wording}`;
+      line.textContent = `${counts[mark].length.toLocaleString()} ${wording}`;
       return line;
     }),
   );
   const go = document.getElementById("prune-go");
-  go.disabled = !lastTotals.marked;
-  go.textContent = lastTotals.marked ? `Delete ${lastTotals.marked.toLocaleString()}` : "Delete";
+  go.disabled = !marks.length;
+  go.textContent = marks.length ? `Delete ${marks.length.toLocaleString()}` : "Delete";
 }
 
-async function showQueue() {
-  queueEmpty.hidden = true;
-  queue.replaceChildren();
-  try {
-    const { marks } = await fetchJson("/api/photos/marks");
-    queue.replaceChildren(...marks.map(queueRow));
-    queueEmpty.hidden = marks.length > 0;
-  } catch (error) {
-    showError(error.message);
+function requeue(assetId, mark) {
+  if (queued === null) return;
+  if (mark) {
+    queued = queued.map((item) => (item.asset_id === assetId ? { ...item, mark } : item));
+  } else {
+    queued = queued.filter((item) => item.asset_id !== assetId);
+    queue.querySelector(`.prune-queue-row[data-id="${CSS.escape(assetId)}"]`)?.remove();
+    queueEmpty.hidden = queued.length > 0;
   }
+  showPruneSummary();
 }
 
 // One queued decision: what it is, what deleting it frees, and the same control
@@ -651,13 +682,8 @@ function queueRow(mark) {
   ]
     .filter(Boolean)
     .join(" · ");
-  showMarks(row.querySelector(".detail-marks"), mark.asset_id, mark.mark);
+  showMarks(row.querySelector(".detail-marks"), mark.asset_id, mark.mark, mark.original_bytes);
   return row;
-}
-
-function dropQueueRow(assetId) {
-  queue.querySelector(`.prune-queue-row[data-id="${CSS.escape(assetId)}"]`)?.remove();
-  queueEmpty.hidden = queue.children.length > 0;
 }
 
 // The first option is the "any" one the markup ships with, and it is what a
@@ -711,9 +737,8 @@ function job(url, button) {
     try {
       state = await fetchJson(url);
     } catch (error) {
-      button.dataset.busy = "false";
-      button.disabled = false;
       showError(error.message);
+      setTimeout(poll, REFRESH_POLL_MS);
       return;
     }
     show(state);
@@ -722,22 +747,17 @@ function job(url, button) {
       setTimeout(poll, REFRESH_POLL_MS);
       return;
     }
-    // A failure is the page's to report whether or not this page watched the
-    // run: it is why the library did not change, and it is still true on a
-    // reload. What a finished run managed is news, so it is only said to the
-    // page that was watching, and only for as long as a toast lasts.
+    // A failure is reported whether or not this page watched the run: it is
+    // why the library did not change, and it is still true on a reload. What a
+    // finished run managed is news only to the page that was watching.
     if (state.status === "error") {
       hideToast();
       showError(state.message);
+    } else if (watched) {
+      showToast(state.message);
+      await reloadLibrary();
     }
-    if (watched) {
-      watched = false;
-      if (state.status === "done") {
-        showToast(state.message);
-        await loadFacets();
-        await loadPage();
-      }
-    }
+    watched = false;
   }
 
   async function start() {
@@ -754,6 +774,16 @@ function job(url, button) {
   }
 
   return { start, poll };
+}
+
+async function reloadLibrary() {
+  try {
+    await loadFacets();
+  } catch (error) {
+    showError(error.message);
+    return;
+  }
+  await loadPage();
 }
 
 const refreshJob = job("/api/photos/refresh", refreshButton);

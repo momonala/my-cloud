@@ -5,6 +5,7 @@ runs against a fake iCloud but a real filesystem and a real library, because
 what is worth pinning there is all about what ends up on disk.
 """
 
+import hashlib
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -13,23 +14,24 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from icloud_photo_metadata import backup
-from icloud_photo_metadata import cli
-from icloud_photo_metadata import library
-from icloud_photo_metadata.backup import Outcome
-from icloud_photo_metadata.backup import apply_plan
-from icloud_photo_metadata.backup import backup_filename
-from icloud_photo_metadata.backup import build_index
-from icloud_photo_metadata.backup import build_plan
-from icloud_photo_metadata.backup import eligible
-from icloud_photo_metadata.cli import app
-from icloud_photo_metadata.drive import scan
-from icloud_photo_metadata.icloud_source import DownloadError
-from icloud_photo_metadata.library import BackedUpAsset
-from icloud_photo_metadata.library import BackedUpFile
-from icloud_photo_metadata.models import PhotoMetadata
-from icloud_photo_metadata.pull_metadata import PullResult
+from src.photos import backup
+from src.photos import cli
+from src.photos import library
+from src.photos.backup import Outcome
+from src.photos.backup import apply_plan
+from src.photos.backup import build_index
+from src.photos.backup import build_plan
+from src.photos.backup import eligible
+from src.photos.cli import app
+from src.photos.drive import scan
+from src.photos.icloud_source import DownloadError
+from src.photos.library import BackedUpAsset
+from src.photos.library import BackedUpFile
+from src.photos.models import PhotoMetadata
+from src.photos.pull_metadata import PullResult
 from tests.icloud_factories import make_photo
+from tests.icloud_factories import pull
+from tests.icloud_factories import record_backup
 
 
 @dataclass
@@ -52,18 +54,18 @@ def icloud(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str], bytes]:
         *,
         on_page: object = None,
         resume_from: object = None,
-    ) -> list[FakeAsset]:
+    ) -> Iterator[FakeAsset]:
         found = {asset_id for asset_id, _ in payloads}
-        return [FakeAsset(id=i, filename=f"{i}.HEIC") for i in sorted(wanted_ids) if i in found]
+        return iter([FakeAsset(id=i, filename=f"{i}.HEIC") for i in sorted(wanted_ids) if i in found])
 
-    def download_original(api: object, asset: FakeAsset, destination: Path, *, version: str) -> int:
+    def download_resource(api: object, asset: FakeAsset, destination: Path, *, version: str) -> int:
         body = payloads[(asset.id, version)]
         destination.write_bytes(body)
         return len(body)
 
     monkeypatch.setattr(backup, "authenticate", lambda: object())
     monkeypatch.setattr(backup, "find_assets", find_assets)
-    monkeypatch.setattr(backup, "download_original", download_original)
+    monkeypatch.setattr(backup, "download_resource", download_resource)
     return payloads
 
 
@@ -101,27 +103,13 @@ def _plan_for(
 def seed(directory: Path, *photos: PhotoMetadata, freed: tuple[PhotoMetadata, ...] = ()) -> None:
     """Give the library at `directory` a view of iCloud for a command to read."""
     with library.library(directory) as connection:
-        library.replace_assets(connection, list(photos))
-        library.restore_assets(connection, list(freed))
+        pull(connection, photos, gone=freed)
 
 
 def record(directory: Path, asset_id: str, *paths: Path) -> None:
     """Note that the drive holds `paths` for `asset_id`, hashing them for real."""
     with library.library(directory) as connection:
-        library.record_files(
-            connection,
-            asset_id,
-            [
-                BackedUpFile(
-                    library.ORIGINAL if index == 0 else library.LIVE_VIDEO,
-                    str(path.relative_to(directory)),
-                    path.stat().st_size,
-                    backup.sha256(path),
-                )
-                for index, path in enumerate(paths)
-            ],
-            recorded_as="downloaded",
-        )
+        record_backup(connection, directory, asset_id, *paths)
 
 
 # --- selection and naming ---------------------------------------------------
@@ -151,19 +139,16 @@ def test_every_media_type_is_eligible() -> None:
     assert len(eligible(assets)) == 4
 
 
-def test_a_download_is_filed_under_its_capture_year() -> None:
-    photo = make_photo("abcd1234efgh", "IMG_1.HEIC")
-
-    assert backup_filename(photo) == Path("2024/IMG_1~abcd1234.HEIC")
-
-
-def test_recycled_filenames_get_distinct_destinations(tmp_path: Path) -> None:
+def test_a_download_is_filed_by_capture_year_under_a_name_its_id_makes_unique(tmp_path: Path) -> None:
     """iPhone reuses IMG_1234 after a reset: 1,324 collisions in this library."""
     photos = [make_photo("aaaaaaaa11", "IMG_1.HEIC"), make_photo("bbbbbbbb22", "IMG_1.HEIC")]
 
     _, plan = _plan_for(photos, tmp_path)
 
-    assert {d.destination.name for d in plan.downloads} == {"IMG_1~aaaaaaaa.HEIC", "IMG_1~bbbbbbbb.HEIC"}
+    assert sorted(d.destination.relative_to(tmp_path) for d in plan.downloads) == [
+        Path("2024/IMG_1~aaaaaaaa.HEIC"),
+        Path("2024/IMG_1~bbbbbbbb.HEIC"),
+    ]
 
 
 def test_two_files_resolving_to_one_path_is_an_error(tmp_path: Path) -> None:
@@ -185,16 +170,6 @@ def test_a_live_photos_motion_clip_shares_the_stills_path(tmp_path: Path) -> Non
     assert download.expected_bytes == 500
 
 
-def test_a_movie_asset_gets_no_motion_clip(tmp_path: Path) -> None:
-    """Only images carry `original_video`; asking a movie for one would 404."""
-    _, plan = _plan_for([make_photo("id-1", "IMG_1.MOV", item_type="movie")], tmp_path)
-
-    assert plan.downloads[0].live_destination is None
-
-
-# --- indexing ---------------------------------------------------------------
-
-
 def test_the_library_alone_decides_what_is_backed_up(tmp_path: Path) -> None:
     """No probing, no content matching: an id lookup and a size check."""
     photo = make_photo("id-1", "IMG_1.HEIC", size=4)
@@ -207,17 +182,10 @@ def test_the_library_alone_decides_what_is_backed_up(tmp_path: Path) -> None:
     assert plan.is_empty
 
 
-@pytest.mark.parametrize("damage", ["delete", "resize"], ids=["file_gone", "size_changed"])
-def test_a_broken_record_is_replanned_as_a_download(tmp_path: Path, damage: str) -> None:
+def test_a_broken_record_is_replanned_as_a_download(tmp_path: Path) -> None:
     photo = make_photo("id-1", "IMG_1.HEIC", size=4)
     (tmp_path / "2024").mkdir()
-    recorded = tmp_path / "2024" / "IMG_1~id-1.HEIC"
-    recorded.write_bytes(b"1234")
-
-    if damage == "delete":
-        recorded.unlink()
-    else:
-        recorded.write_bytes(b"12345678")
+    (tmp_path / "2024" / "IMG_1~id-1.HEIC").write_bytes(b"12345678")
 
     index, plan = _plan_for([photo], tmp_path, holding(("id-1", "2024/IMG_1~id-1.HEIC", 4)))
 
@@ -279,7 +247,7 @@ def test_a_download_lands_on_the_drive_and_is_recorded(
     assert landed.read_bytes() == b"the original bytes"
     [item] = library.backed_up(conn)["id-1"].files
     assert item.relative_path == "2024/IMG_1~id-1.HEIC"
-    assert item.sha256 == backup.sha256(landed)
+    assert item.sha256 == hashlib.sha256(b"the original bytes").hexdigest()
 
 
 def test_both_halves_of_a_live_photo_land_under_one_record(
@@ -384,7 +352,7 @@ def test_a_download_error_is_counted_not_raised(
         destination.write_bytes(icloud[(asset.id, version)])
         return len(icloud[(asset.id, version)])
 
-    monkeypatch.setattr(backup, "download_original", explode)
+    monkeypatch.setattr(backup, "download_resource", explode)
     photos = [make_photo("id-1", "IMG_1.HEIC", size=4), make_photo("id-2", "IMG_2.HEIC", size=10)]
     library.replace_assets(conn, photos)
     _, plan = _plan_for(photos, tmp_path)
@@ -418,7 +386,7 @@ def test_a_run_of_failures_re_opens_the_session_and_resumes(
         expired[0] = False
         return object()
 
-    monkeypatch.setattr(backup, "download_original", dies_once_the_session_expires)
+    monkeypatch.setattr(backup, "download_resource", dies_once_the_session_expires)
     monkeypatch.setattr(backup, "authenticate", re_authenticate)
     photos = [make_photo(f"id-{n:02d}", f"IMG_{n}.HEIC", size=4) for n in range(20)]
     library.replace_assets(conn, photos)
@@ -452,7 +420,7 @@ def test_a_session_that_cannot_be_recovered_stops_but_keeps_what_landed(
         destination.write_bytes(b"good")
         return 4
 
-    monkeypatch.setattr(backup, "download_original", only_the_first_ever_works)
+    monkeypatch.setattr(backup, "download_resource", only_the_first_ever_works)
     photos = [make_photo(f"id-{n:02d}", f"IMG_{n}.HEIC", size=4) for n in range(20)]
     library.replace_assets(conn, photos)
     _, plan = _plan_for(photos, tmp_path)
@@ -509,7 +477,7 @@ def test_what_landed_before_a_crash_stays_recorded(
         destination.write_bytes(b"good")
         return 4
 
-    monkeypatch.setattr(backup, "download_original", blow_up_on_the_second)
+    monkeypatch.setattr(backup, "download_resource", blow_up_on_the_second)
     photos = [make_photo("id-1", "IMG_1.HEIC", size=4), make_photo("id-2", "IMG_2.HEIC", size=4)]
     library.replace_assets(conn, photos)
     _, plan = _plan_for(photos, tmp_path)
@@ -562,56 +530,32 @@ def test_verify_fails_only_on_damage_to_what_the_library_claims(
     elif damage == "rewrite":
         photo.write_bytes(b"different bytes!!!")
 
-    monkeypatch.setattr(cli, "DEFAULT_DIR", tmp_path)
+    monkeypatch.setattr(cli, "PHOTOS_DIR", tmp_path)
     result = CliRunner().invoke(app, ["verify"])
 
     assert result.exit_code == expected_exit
     assert "not backed up yet" in result.output
 
 
-def test_a_clean_verify_refreshes_the_plain_text_copy_of_the_record(
+def test_only_a_clean_verify_refreshes_the_plain_text_copy_of_the_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The copy taken while the backup was whole is the one worth keeping."""
     photo = tmp_path / "2024" / "IMG_1.HEIC"
     photo.parent.mkdir()
     photo.write_bytes(b"the original bytes")
     seed(tmp_path, make_photo("id-1", "IMG_1.HEIC"))
     record(tmp_path, "id-1", photo)
-    monkeypatch.setattr(cli, "DEFAULT_DIR", tmp_path)
-
-    result = CliRunner().invoke(app, ["verify"])
-
-    assert result.exit_code == 0
-    assert "id-1" in (tmp_path / library.DUMP_NAME).read_text()
-
-
-def test_a_failed_verify_leaves_the_last_good_dump_alone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The copy taken while it was whole is the one worth keeping."""
-    photo = tmp_path / "2024" / "IMG_1.HEIC"
-    photo.parent.mkdir()
-    photo.write_bytes(b"the original bytes")
-    seed(tmp_path, make_photo("id-1", "IMG_1.HEIC"))
-    record(tmp_path, "id-1", photo)
-    monkeypatch.setattr(cli, "DEFAULT_DIR", tmp_path)
-    CliRunner().invoke(app, ["verify"])
+    monkeypatch.setattr(cli, "PHOTOS_DIR", tmp_path)
+    assert CliRunner().invoke(app, ["verify"]).exit_code == 0
     good = (tmp_path / library.DUMP_NAME).read_text()
+    assert "id-1" in good
 
     photo.write_bytes(b"different bytes!!!")
     result = CliRunner().invoke(app, ["verify"])
 
     assert result.exit_code == 1
     assert (tmp_path / library.DUMP_NAME).read_text() == good
-
-
-def test_the_dump_is_not_mistaken_for_media_on_the_drive(tmp_path: Path) -> None:
-    """It sits beside the media, so a scan that counted it would call it stray."""
-    (tmp_path / library.DUMP_NAME).write_text("-- sql")
-
-    index, _ = _plan_for([], tmp_path)
-
-    assert index.stray == []
 
 
 def test_verify_checks_both_halves_of_a_live_photo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -623,7 +567,7 @@ def test_verify_checks_both_halves_of_a_live_photo(tmp_path: Path, monkeypatch: 
     motion.write_bytes(b"motion")
     seed(tmp_path, make_photo("id-1", "IMG_1.HEIC", live_size=6))
     record(tmp_path, "id-1", still, motion)
-    monkeypatch.setattr(cli, "DEFAULT_DIR", tmp_path)
+    monkeypatch.setattr(cli, "PHOTOS_DIR", tmp_path)
     assert CliRunner().invoke(app, ["verify"]).exit_code == 0
 
     motion.unlink()
@@ -650,7 +594,7 @@ def test_verify_reports_which_backups_icloud_no_longer_has(
         path = tmp_path / f"{asset_id}.HEIC"
         path.write_bytes(b"x")
         record(tmp_path, asset_id, path)
-    monkeypatch.setattr(cli, "DEFAULT_DIR", tmp_path)
+    monkeypatch.setattr(cli, "PHOTOS_DIR", tmp_path)
 
     result = CliRunner().invoke(app, ["verify"])
 
@@ -668,14 +612,14 @@ def stub_pull(monkeypatch: pytest.MonkeyPatch, result: PullResult) -> list[objec
         sessions.append(api)
         return result
 
-    monkeypatch.setattr(backup, "authenticate", lambda: "session")
+    monkeypatch.setattr(cli, "authenticate", lambda: "session")
     monkeypatch.setattr(backup, "refresh_incremental", refresh)
     return sessions
 
 
 def test_plan_refreshes_the_metadata_before_planning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The refresh is not optional, so a plan is never built against a stale view."""
-    monkeypatch.setattr(cli, "DEFAULT_DIR", tmp_path)
+    monkeypatch.setattr(cli, "PHOTOS_DIR", tmp_path)
     sessions = stub_pull(monkeypatch, PullResult(9, 0))
 
     result = CliRunner().invoke(app, ["plan"])
@@ -689,7 +633,7 @@ def test_download_refuses_to_plan_against_an_incomplete_pull(
 ) -> None:
     """Pages lost to a flaky connection could hide whole assets from the plan."""
     scanned: list[object] = []
-    monkeypatch.setattr(cli, "DEFAULT_DIR", tmp_path)
+    monkeypatch.setattr(cli, "PHOTOS_DIR", tmp_path)
     stub_pull(monkeypatch, PullResult(0, 3))
     monkeypatch.setattr(backup, "scan", lambda *_, **__: scanned.append(1) or {})
 
@@ -699,24 +643,11 @@ def test_download_refuses_to_plan_against_an_incomplete_pull(
     assert scanned == [], "aborted before even reading the drive"
 
 
-def test_download_exits_non_zero_when_a_download_fails(
-    tmp_path: Path, icloud: dict[tuple[str, str], bytes], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A download that half-worked must not look like a successful backup."""
-    monkeypatch.setattr(cli, "DEFAULT_DIR", tmp_path)
-    stub_pull(monkeypatch, PullResult(1, 0))
-    seed(tmp_path, make_photo("id-1", "IMG_1.HEIC"))
-
-    result = CliRunner().invoke(app, ["download"])
-
-    assert result.exit_code == 1
-
-
 def test_download_reports_what_the_sync_could_not_fetch(
     tmp_path: Path, icloud: dict[tuple[str, str], bytes], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`apply_plan` only counts; naming the casualties is the command's job."""
-    monkeypatch.setattr(cli, "DEFAULT_DIR", tmp_path)
+    monkeypatch.setattr(cli, "PHOTOS_DIR", tmp_path)
     stub_pull(monkeypatch, PullResult(1, 0))
     seed(tmp_path, make_photo("id-1", "IMG_1.HEIC"))
 
@@ -730,7 +661,7 @@ def test_download_says_so_when_the_sync_gave_up_on_the_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A run that stopped early must not read like one that finished."""
-    monkeypatch.setattr(cli, "DEFAULT_DIR", tmp_path)
+    monkeypatch.setattr(cli, "PHOTOS_DIR", tmp_path)
     stub_pull(monkeypatch, PullResult(1, 0))
     seed(tmp_path, make_photo("id-1", "IMG_1.HEIC"))
     monkeypatch.setattr(

@@ -8,7 +8,7 @@ import re
 
 import src.web.app as app_module
 import src.web.tiles as tiles
-from src.web.nav import NAV_ITEMS
+from src.web.app import create_app
 
 
 def _current_nav_link(body: str) -> str | None:
@@ -17,14 +17,20 @@ def _current_nav_link(body: str) -> str | None:
     return match.group(1) if match else None
 
 
-def test_the_nav_links_every_page(client):
-    body = client.get("/findmy").data.decode()
-    for item in NAV_ITEMS:
-        assert item.label in body
+def test_with_the_photo_drive_the_nav_links_both_pages(tmp_path):
+    body = create_app(start_poller=False, photos_dir=tmp_path).test_client().get("/findmy").data.decode()
+    assert 'href="/findmy"' in body
+    assert 'href="/photos"' in body
+
+
+def test_without_the_photo_drive_there_is_no_photos_page(client):
+    assert client.get("/photos").status_code == 404
+    assert client.get("/api/photos/assets").status_code == 404
+    assert 'href="/photos"' not in client.get("/findmy").data.decode()
 
 
 def test_the_root_opens_the_first_page(client):
-    """There is no landing page any more -- the nav is the only index."""
+    """There is no landing page; Find My is the page every install has."""
     response = client.get("/")
     assert response.status_code == 302
     assert response.headers["Location"] == "/findmy"

@@ -1,68 +1,48 @@
-"""Running an iCloud sync from the gallery, off the request thread.
-
-The same work `python -m icloud_photo_metadata download` does, with its
-progress on an object a poll can read instead of on a terminal. A pull plus a
-few hundred downloads runs for minutes, so the request that starts it returns
-immediately and the page asks how it is going.
-
-One at a time, process-wide: two syncs would fight over the same session and
-the same rows, and the second would find nothing left to do anyway.
-"""
+"""Running an iCloud sync off the request thread: `mycloud photos download`, polled."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
-from icloud_photo_metadata import library
-from icloud_photo_metadata.backup import MetadataPullFailed
-from icloud_photo_metadata.backup import apply_plan
-from icloud_photo_metadata.backup import survey
+from src.photos import library
+from src.photos.backup import MetadataPullFailed
+from src.photos.backup import Outcome
+from src.photos.backup import apply_plan
+from src.photos.backup import survey
+from src.photos.icloud_source import authenticate
 from src.web.photos.jobs import BackgroundJob
+from src.web.photos.jobs import JobStatus
+from src.web.photos.jobs import plural
 
 
 class Refresh(BackgroundJob):
-    """The one sync this process will run."""
+    """The sync this process runs."""
 
     def __init__(self) -> None:
-        super().__init__(
-            name="photos-refresh",
-            # No opening phase: the spinning refresh button already says a
-            # pull is under way, and the status line is for its progress.
-            opening_phase="",
-            counters={"downloading": 0, "downloaded": 0, "failed": 0},
-        )
+        super().__init__(name="photos-refresh", opening_phase="")
+
+    def start(self, directory: Path) -> bool:
+        return self._launch(lambda: self._run(directory))
 
     def _run(self, directory: Path) -> None:
         try:
             with library.library(directory) as conn:
-                found = survey(conn, directory, quiet=True)
+                found = survey(conn, directory, api=authenticate())
                 if found.plan.is_empty:
-                    self._finish("done", "The drive already matches iCloud.")
+                    self._finish(JobStatus.DONE, "The drive already matches iCloud.")
                     return
-
-                waiting = len(found.plan.downloads)
-                self._update(
-                    phase=f"Downloading {waiting:,} new file{'s' if waiting != 1 else ''}",
-                    downloading=waiting,
-                )
+                self._update_phase(f"Downloading {plural(len(found.plan.downloads), 'new file')}")
                 outcome = apply_plan(found.plan, directory, conn, api=found.api)
         except MetadataPullFailed as incomplete:
             self._finish(
-                "error",
-                f"{incomplete.result.failed_pages} metadata pages failed; the library was left "
-                "unchanged and nothing was downloaded.",
+                JobStatus.ERROR,
+                f"{incomplete.result.failed_pages} metadata pages failed, so nothing was downloaded.",
             )
         else:
-            self._finish(
-                "done",
-                _outcome_message(outcome),
-                downloaded=outcome.downloaded,
-                failed=outcome.failed,
-            )
+            self._finish(JobStatus.DONE, _outcome_message(outcome))
 
 
-def _outcome_message(outcome: Any) -> str:
+def _outcome_message(outcome: Outcome) -> str:
     parts = [f"Downloaded {outcome.downloaded:,}."]
     if outcome.failed:
         parts.append(f"{outcome.failed:,} failed; run the refresh again to retry them.")

@@ -36,17 +36,6 @@ dependencies = [
     "pillow>=13.0.0",
     "pillow-heif>=1.8.1",
 ]
-# icloud_photo_metadata/ only -- a local backup tool the service never runs.
-# Deliberately absent from `default-groups`, so install/install.sh's plain
-# `uv sync` leaves it off the deploy target. Run the tool with
-# `uv run --group photos python -m icloud_photo_metadata ...`.
-photos = [
-    "tqdm>=4.66.0",
-    # The gallery resizes originals on request; 76% of the library is HEIC,
-    # which browsers other than Safari will not render.
-    "pillow>=10.0.0",
-    "pillow-heif>=0.16.0",
-]
 
 [tool.config]
 # Port `mycloud serve` binds by default, and the one install/install.sh points
@@ -115,7 +104,7 @@ python_files = ["test_*.py"]
 addopts = "-q --cov --cov-report=term-missing --cov-report=xml"
 
 [tool.coverage.run]
-source = ["src", "icloud_photo_metadata"]
+source = ["src"]
 omit = ["tests/*", "*/test_*.py"]
 
 [tool.coverage.report]

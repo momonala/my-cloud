@@ -1,11 +1,7 @@
 """Back up the iCloud media library to a directory on disk.
 
-Photos, videos and GIFs are one kind of thing here: an asset with original bytes
-worth keeping.
-
-Indexing is a library lookup by asset id -- no guessing, no probing, no content
-matching. That holds because the backup directory contains only files this tool
-downloaded, one per asset, under a name carrying that asset's id.
+Indexing is a library lookup by asset id: the directory holds only files this tool
+downloaded, each under a name carrying its asset's id.
 """
 
 from __future__ import annotations
@@ -22,34 +18,27 @@ from typing import NamedTuple
 
 from tqdm import tqdm
 
-from icloud_photo_metadata import library
-from icloud_photo_metadata.drive import scan
-from icloud_photo_metadata.drive import sha256
-from icloud_photo_metadata.icloud_source import DownloadError
-from icloud_photo_metadata.icloud_source import authenticate
-from icloud_photo_metadata.icloud_source import download_original
-from icloud_photo_metadata.icloud_source import find_assets
-from icloud_photo_metadata.library import BackedUpAsset
-from icloud_photo_metadata.library import BackedUpFile
-from icloud_photo_metadata.models import PhotoMetadata
-from icloud_photo_metadata.pull_metadata import PullResult
-from icloud_photo_metadata.pull_metadata import refresh_incremental
+from src.photos import library
+from src.photos.drive import scan
+from src.photos.drive import sha256
+from src.photos.icloud_source import HIDDEN_ALBUM
+from src.photos.icloud_source import TRASH_ALBUM
+from src.photos.icloud_source import DownloadError
+from src.photos.icloud_source import authenticate
+from src.photos.icloud_source import download_resource
+from src.photos.icloud_source import find_assets
+from src.photos.library import BackedUpAsset
+from src.photos.library import BackedUpFile
+from src.photos.models import PhotoMetadata
+from src.photos.pull_metadata import PullResult
+from src.photos.pull_metadata import refresh_incremental
 
-DEFAULT_DIR = Path("/Volumes/TOSHIBA_1TB/pictures/icloud-backup")
+EXCLUDED_ALBUMS = frozenset({HIDDEN_ALBUM, TRASH_ALBUM})
 
-EXCLUDED_ALBUMS = frozenset({"Hidden", "Recently Deleted"})
-
-# A run interrupted between writing a file and recording it leaves the first
-# kind looking like the second.
 RecordSource = Literal["downloaded", "found on the drive"]
 
-# A run this long is the signature of a dead session, not of bad assets.
 _MAX_CONSECUTIVE_FAILURES = 10
-
-# Without a cap, an asset failing for its own reasons stalls every pass forever.
 _MAX_ASSET_ATTEMPTS = 2
-
-# Any progress resets this, so a long sync survives any number of expiries.
 MAX_FRUITLESS_REFRESHES = 3
 
 
@@ -64,7 +53,6 @@ class BackupIndex:
 
     recorded: list[str]
     missing: list[PhotoMetadata]
-    # Always empty in a healthy backup: a file no record claims is an anomaly.
     stray: list[Path]
 
 
@@ -121,18 +109,25 @@ class Download:
         return [self.destination] + ([self.live_destination] if self.live_destination else [])
 
     def wanted(self) -> list[_Wanted]:
-        """Every file this download owes, in the order they are recorded."""
-        files = [_Wanted(library.ORIGINAL, "original", self.destination, self.photo.original_size_bytes or 0)]
+        """Every file this download owes, in the order they are recorded.
+
+        Raises:
+            DownloadError: If iCloud reported no size to check a file against.
+        """
+        files = [(library.ORIGINAL, "original", self.destination, self.photo.original_size_bytes)]
         if self.live_destination is not None:
             files.append(
-                _Wanted(
+                (
                     library.LIVE_VIDEO,
                     "original_video",
                     self.live_destination,
-                    self.photo.live_video_size_bytes or 0,
+                    self.photo.live_video_size_bytes,
                 )
             )
-        return files
+        for _, version, _, size in files:
+            if size is None:
+                raise DownloadError(f"{self.photo.filename}: iCloud reports no size for its {version}")
+        return [_Wanted(kind, version, destination, size) for kind, version, destination, size in files]
 
 
 @dataclass(frozen=True)
@@ -151,12 +146,7 @@ class SyncPlan:
 
 
 def backup_filename(photo: PhotoMetadata) -> Path:
-    """The drive-relative path a downloaded asset takes.
-
-    The id fragment is unconditional because iPhone recycles `IMG_1234`
-    numbering after a reset, so two live assets can claim one name. Carrying the
-    id makes every name unique with no collision search.
-    """
+    """The drive-relative path a downloaded asset takes, unique by its id fragment."""
     name = Path(photo.filename)
     return Path(str(photo.asset_date.year)) / f"{name.stem}~{photo.id[:8]}{name.suffix}"
 
@@ -168,8 +158,6 @@ def live_filename(photo: PhotoMetadata) -> Path:
 
 def build_plan(index: BackupIndex, directory: Path) -> SyncPlan:
     """Turn the index into the work a sync would do.
-
-    Desired state rather than steps, so applying it twice is a no-op.
 
     Raises:
         ValueError: If two files want one path, which would mean one silently
@@ -190,11 +178,7 @@ def build_plan(index: BackupIndex, directory: Path) -> SyncPlan:
 
 
 class MetadataPullFailed(Exception):
-    """The metadata pull lost pages, so the library was left as it was.
-
-    Planning against a partial view could miss whole assets, and a download
-    reporting success against it would claim a backup it never made.
-    """
+    """The metadata pull lost pages, so nothing was planned or downloaded."""
 
     def __init__(self, result: PullResult) -> None:
         super().__init__(f"{result.failed_pages} metadata pages failed after retries.")
@@ -208,38 +192,21 @@ class Survey:
     plan: SyncPlan
     index: BackupIndex
     api: Any
-    # Not just the eligible ones: the comparison needs Hidden and Recently
-    # Deleted to tell a freed asset from a hidden one.
     in_icloud: list[PhotoMetadata]
     pulled: PullResult
     files_on_drive: int
 
 
-def survey(
-    conn: sqlite3.Connection,
-    directory: Path,
-    *,
-    api: Any | None = None,
-    quiet: bool = False,
-) -> Survey:
+def survey(conn: sqlite3.Connection, directory: Path, *, api: Any) -> Survey:
     """Refresh the metadata, then work out what the drive is missing.
 
-    Shared by the CLI's plan and download and by the web's refresh, so the
-    three cannot disagree. The refresh is not optional: a plan built from
-    whatever the library last held could report the drive matches iCloud
-    having never asked iCloud anything.
-
     Raises:
-        MetadataPullFailed: If the pull lost pages. Nothing was written.
+        MetadataPullFailed: If the pull lost pages.
     """
-    if api is None:
-        api = authenticate()
-    pulled = refresh_incremental(conn, api, quiet=quiet)
+    pulled = refresh_incremental(conn, api)
     if not pulled.is_complete:
         raise MetadataPullFailed(pulled)
 
-    # A freed asset cannot be downloaded, so counting it missing would put it
-    # in every plan forever.
     in_icloud = library.load_assets(conn, in_icloud_only=True)
     photos = eligible(in_icloud)
     files = scan(directory)
@@ -263,17 +230,14 @@ class Outcome:
     failed: int = 0
     aborted: bool = False
     sessions_reopened: int = 0
-    # Still owed when the sync stopped. Already counted in `failed`.
+    # Still owed when the sync stopped; already counted in `failed`.
     remaining: int = 0
-    # Filenames no album turned up. Empty on an aborted run, which cannot tell
-    # a missing asset from an unreached one.
+    # Filenames no album turned up; empty on an aborted run.
     unfetched: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
 class _PassResult:
-    # A pass stalls on a run of download failures or on the crawl losing the
-    # session. Both read the same way: re-authenticate and resume.
     stalled: bool
     downloaded: int
 
@@ -294,12 +258,7 @@ class _Fetched:
 
 @dataclass
 class _Sync:
-    """What survives from one pass of `apply_plan` to the next.
-
-    An asset leaves `outstanding` when its files are recorded, or when it has
-    failed often enough to be called failed. State that resets with each pass
-    stays local to `_run_pass`.
-    """
+    """What survives from one pass of `apply_plan` to the next."""
 
     directory: Path
     conn: sqlite3.Connection
@@ -307,44 +266,23 @@ class _Sync:
     outstanding: dict[str, Download]
     outcome: Outcome = field(default_factory=Outcome)
     failures_by_asset: dict[str, int] = field(default_factory=dict)
-    # A pass that re-opens the session resumes from these rather than walking
-    # the whole library again.
     next_offset_by_album: dict[str, int] = field(default_factory=dict)
     pages_crawled: int = 0
 
     def report(self) -> None:
-        """Put the counters on the bar.
-
-        The count itself moves only when a download is recorded, and the crawl
-        can page past thousands of backed-up assets first -- minutes of a bar
-        sitting at zero.
-        """
+        """Put the crawl's page count on the bar, which otherwise sits at zero while it pages."""
         self.progress.set_postfix(pages=self.pages_crawled, failed=self.outcome.failed)
 
 
-def apply_plan(
-    plan: SyncPlan,
-    directory: Path,
-    conn: sqlite3.Connection,
-    *,
-    api: Any | None = None,
-) -> Outcome:
+def apply_plan(plan: SyncPlan, directory: Path, conn: sqlite3.Connection, *, api: Any) -> Outcome:
     """Execute the plan, recording each asset in the library as it lands.
 
-    A long run of failures means the session expired rather than the library
-    being broken, so the sync re-opens it and resumes with what it still owes,
-    giving up only once re-authenticating buys no downloads at all.
-
-    Writes nothing but the progress bar; what happened is on the `Outcome`.
-
-    Args:
-        api: An authenticated session to reuse. Left out, one is opened here.
+    A long run of failures reads as an expired session, so the sync re-opens it
+    and resumes, giving up only once re-authenticating buys no downloads at all.
     """
     if not plan.downloads:
         return Outcome()
 
-    if api is None:
-        api = authenticate()
     sync = _Sync(
         directory=directory,
         conn=conn,
@@ -358,9 +296,7 @@ def apply_plan(
             resumed = bool(sync.next_offset_by_album)
             result = _run_pass(sync, api)
             if not result.stalled:
-                # A resumed pass skipped the pages an earlier one had read, so
-                # anything still outstanding might be back there rather than
-                # gone. One full sweep settles it before calling it missing.
+                # A resumed pass skipped pages an earlier one read; sweep once in full.
                 if resumed and sync.outstanding:
                     sync.next_offset_by_album.clear()
                     continue
@@ -383,12 +319,7 @@ def apply_plan(
 
 
 def _run_pass(sync: _Sync, api: Any) -> _PassResult:
-    """One crawl of the albums over one session, downloading each asset it finds.
-
-    Serial throughout: Apple serves the crawl and the downloads over one
-    session, so concurrency buys little while making a dropped connection
-    everyone's problem.
-    """
+    """One crawl of the albums over one session, downloading each asset it finds."""
     downloaded_before = sync.outcome.downloaded
     consecutive_failures = 0
     albums = {download.photo.source_album for download in sync.outstanding.values()}
@@ -401,14 +332,12 @@ def _run_pass(sync: _Sync, api: Any) -> _PassResult:
     def ended(*, stalled: bool) -> _PassResult:
         return _PassResult(stalled=stalled, downloaded=sync.outcome.downloaded - downloaded_before)
 
-    assets = iter(
-        find_assets(
-            api,
-            set(sync.outstanding),
-            albums,
-            on_page=on_page,
-            resume_from=dict(sync.next_offset_by_album),
-        )
+    assets = find_assets(
+        api,
+        set(sync.outstanding),
+        albums,
+        on_page=on_page,
+        resume_from=dict(sync.next_offset_by_album),
     )
     while True:
         try:
@@ -416,7 +345,7 @@ def _run_pass(sync: _Sync, api: Any) -> _PassResult:
         except StopIteration:
             return ended(stalled=False)
         except Exception as error:  # noqa: BLE001 -- a dead session surfaces as whatever requests raises
-            tqdm.write(f"  ! the album crawl failed: {error}")
+            tqdm.write(f"  ! the album crawl failed: {type(error).__name__}: {error}")
             return ended(stalled=True)
         if _fetch_and_record(sync, sync.outstanding[asset.id], api, asset):
             consecutive_failures = 0
@@ -427,10 +356,7 @@ def _run_pass(sync: _Sync, api: Any) -> _PassResult:
 
 
 def _fetch_and_record(sync: _Sync, download: Download, api: Any, asset: Any) -> bool:
-    """Fetch one asset and record it in the library, or count it failed.
-
-    An asset that has failed `_MAX_ASSET_ATTEMPTS` times stops being
-    outstanding: a fresh session will not change why it is failing.
+    """Fetch one asset and record it, or count it failed after `_MAX_ASSET_ATTEMPTS`.
 
     Returns:
         Whether the asset landed.
@@ -480,10 +406,7 @@ def _record(conn: sqlite3.Connection, download: Download, fetched: _Fetched) -> 
 
 
 def _fetch(api: Any, asset: Any, version: str, destination: Path, expected: int) -> tuple[str, RecordSource]:
-    """Ensure `destination` holds `expected` bytes of `asset`, and hash them.
-
-    Keeping a file already there at the right size is what lets a run
-    interrupted between writing and recording cost bookkeeping, not bytes.
+    """Ensure `destination` holds `expected` bytes of `asset`, keeping one already there, and hash them.
 
     Returns:
         The file's hash, and how it got there.
@@ -499,7 +422,7 @@ def _fetch(api: Any, asset: Any, version: str, destination: Path, expected: int)
         return sha256(destination), "found on the drive"
 
     destination.parent.mkdir(parents=True, exist_ok=True)
-    written = download_original(api, asset, destination, version=version)
+    written = download_resource(api, asset, destination, version=version)
     if written != expected:
         destination.unlink(missing_ok=True)
         raise DownloadError(f"{destination.name}: got {written} bytes, expected {expected}")

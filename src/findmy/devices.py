@@ -20,6 +20,7 @@ from pyicloud import PyiCloudService
 from pyicloud.exceptions import PyiCloudAuthRequiredException
 from pyicloud.exceptions import PyiCloudFailedLoginException
 
+from src.core.env import require_credentials
 from src.core.errors import InteractiveAuthRequiredError
 from src.core.errors import LoginFailedError
 from src.core.errors import TwoFactorRejectedError
@@ -28,7 +29,6 @@ from src.core.paths import SESSION_DIR
 from src.core.ram_files import RamMirror
 from src.findmy.tracking import Location
 from src.findmy.tracking import TrackedItem
-from src.findmy.tracking import require_credentials
 
 # Mirrors POLL_INTERVAL_SECONDS in src/findmy/poller.py -- not imported from there
 # because the poller imports this module. pyicloud refreshes device locations on

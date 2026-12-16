@@ -297,8 +297,10 @@ class _IdentityProvider:
 
     def to_json(self, dst=None):
         payload = {"type": "aniLocal", "prov_data": self.prov_data}
-        if dst is not None:
-            Path(dst).write_text(json.dumps(payload))
+        if isinstance(dst, Path):
+            dst.write_text(json.dumps(payload))
+        elif dst is not None:
+            json.dump(payload, dst)
         return payload
 
 

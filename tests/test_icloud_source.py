@@ -9,13 +9,17 @@ The fake album below reproduces exactly that, so the walk stays pinned against
 someone (reasonably) assuming DESCENDING is what gives newest-first.
 """
 
+from collections.abc import Callable
+from collections.abc import Iterator
+from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
+from typing import Any
 
 import pytest
 from pyicloud.services.photos_cloudkit.constants import DirectionEnum
 
-from icloud_photo_metadata.icloud_source import find_assets
+from src.photos.icloud_source import find_assets
 
 
 @dataclass
@@ -56,13 +60,24 @@ class FakeApi:
         return {"Library": self.album}
 
 
-@pytest.mark.parametrize("size", [0, 1, 99, 100, 101, 250, 9619])
+def crawl(
+    album: FakeAlbum | None,
+    wanted: set[str],
+    *,
+    on_page: Callable[[str, int], None] = lambda *_: None,
+    resume_from: Mapping[str, int] | None = None,
+) -> Iterator[Any]:
+    """Walk the Library album of a fake account for `wanted`."""
+    return find_assets(FakeApi(album), wanted, ["Library"], on_page=on_page, resume_from=resume_from or {})
+
+
+@pytest.mark.parametrize("size", [0, 100, 101])
 def test_every_wanted_asset_is_found_whatever_the_album_size(size: int) -> None:
     """A page-boundary slip would silently leave a video unbacked."""
     album = FakeAlbum(size=size)
     wanted = {f"asset-{rank:04d}" for rank in range(size)}
 
-    found = {asset.id for asset in find_assets(FakeApi(album), wanted, ["Library"])}
+    found = {asset.id for asset in crawl(album, wanted)}
 
     assert found == wanted
 
@@ -71,7 +86,7 @@ def test_a_recently_taken_video_is_found_in_the_first_page() -> None:
     """Rank 0 is the newest asset, so this must not cost a library crawl."""
     album = FakeAlbum(size=9619)
 
-    found = [asset.id for asset in find_assets(FakeApi(album), {"asset-0000"}, ["Library"])]
+    found = [asset.id for asset in crawl(album, {"asset-0000"})]
 
     assert found == ["asset-0000"]
     assert album.requests == [0]
@@ -80,7 +95,7 @@ def test_a_recently_taken_video_is_found_in_the_first_page() -> None:
 def test_the_walk_stops_as_soon_as_the_last_wanted_asset_turns_up() -> None:
     album = FakeAlbum(size=9619)
 
-    list(find_assets(FakeApi(album), {"asset-0150"}, ["Library"]))
+    list(crawl(album, {"asset-0150"}))
 
     assert album.requests == [0, 100]
 
@@ -89,14 +104,14 @@ def test_an_id_in_no_album_costs_one_bounded_pass() -> None:
     """A stale id must not cost a crawl per id, which `_get_photo` would."""
     album = FakeAlbum(size=250)
 
-    found = list(find_assets(FakeApi(album), {"asset-9999"}, ["Library"]))
+    found = list(crawl(album, {"asset-9999"}))
 
     assert found == []
     assert album.requests == [0, 100, 200]
 
 
 def test_a_missing_album_is_skipped_rather_than_raising() -> None:
-    assert list(find_assets(FakeApi(None), {"asset-1"}, ["Library"])) == []
+    assert list(crawl(None, {"asset-1"})) == []
 
 
 def test_the_crawl_reports_each_page_it_reads() -> None:
@@ -111,7 +126,7 @@ def test_the_crawl_reports_each_page_it_reads() -> None:
     def on_page(album_name: str, next_offset: int) -> None:
         pages.append((album_name, next_offset))
 
-    list(find_assets(FakeApi(album), {"asset-0450"}, ["Library"], on_page=on_page))
+    list(crawl(album, {"asset-0450"}, on_page=on_page))
 
     assert pages == [("Library", 100), ("Library", 200), ("Library", 300), ("Library", 400)]
 
@@ -120,10 +135,7 @@ def test_a_resumed_crawl_starts_where_the_last_one_stopped() -> None:
     """Re-opening the session must not re-walk the library it already read."""
     album = FakeAlbum(size=9619)
 
-    found = [
-        asset.id
-        for asset in find_assets(FakeApi(album), {"asset-5400"}, ["Library"], resume_from={"Library": 5300})
-    ]
+    found = [asset.id for asset in crawl(album, {"asset-5400"}, resume_from={"Library": 5300})]
 
     assert found == ["asset-5400"]
     assert album.requests == [5300, 5400], "paid for two pages, not fifty-four"

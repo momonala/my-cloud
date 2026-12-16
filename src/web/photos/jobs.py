@@ -1,105 +1,69 @@
-"""The long jobs the gallery starts and then polls, and the thread they run on.
-
-Pulling from iCloud and deleting from it both run for minutes and both talk to
-the same session, so neither can happen on a request thread and neither can
-happen twice at once. What they have in common is all here: one worker, a state
-dict a poll can read, and the two failures every job that touches iCloud shares.
-"""
+"""The long photo jobs the gallery starts and polls: a refresh or a prune, one of either at a time."""
 
 from __future__ import annotations
 
 import logging
 import threading
-from datetime import UTC
-from datetime import datetime
+from collections.abc import Callable
+from enum import StrEnum
 from typing import Any
 
-import click
+from src.core.errors import FindMyError
 
 logger = logging.getLogger(__name__)
 
-# `authenticate` prompts for a 2FA code on stdin, which a web request has no way
-# to answer; it exits rather than hanging, and this says what to do about it.
-NO_SESSION = (
-    "Could not open an iCloud session. Run `uv run --group photos python -m "
-    "icloud_photo_metadata plan` in a terminal to sign in, then try again."
-)
-
-_IDLE: dict[str, Any] = {
-    "status": "idle",
-    "phase": "",
-    "message": "",
-    "started_at": None,
-    "finished_at": None,
-}
+# Both jobs write the same library and share one iCloud session.
+_one_photo_job = threading.Lock()
 
 
-def _now() -> str:
-    return datetime.now(UTC).isoformat()
+class JobStatus(StrEnum):
+    IDLE = "idle"
+    RUNNING = "running"
+    DONE = "done"
+    ERROR = "error"
 
 
 class BackgroundJob:
-    """One job this process will run at a time, and what it is doing.
+    """One kind of job and what its latest run is doing, readable by a poll at any time."""
 
-    Every field a poll reads is written under the lock, so a status request
-    never catches the worker mid-update.
-    """
-
-    def __init__(self, name: str, opening_phase: str, counters: dict[str, int]) -> None:
-        """
-        Args:
-            name: The worker thread's name, for a stack trace to be readable.
-            opening_phase: What `start` reports before the job says otherwise.
-            counters: The job's own numbers, and what they read as before it runs.
-        """
+    def __init__(self, name: str, opening_phase: str) -> None:
         self._name = name
         self._opening_phase = opening_phase
-        self._counters = dict(counters)
         self._lock = threading.Lock()
-        self._state: dict[str, Any] = {**_IDLE, **self._counters}
+        self._state: dict[str, Any] = {"status": JobStatus.IDLE, "phase": "", "message": ""}
 
     def state(self) -> dict[str, Any]:
         with self._lock:
             return dict(self._state)
 
-    def start(self, *args: Any) -> bool:
-        """Kick the job off with `args`, unless it is already running.
-
-        Returns:
-            False if a run is already under way, which is a refusal rather than
-            a failure: the run underway is doing what the caller asked for.
-        """
+    def _launch(self, work: Callable[[], None]) -> bool:
+        """Run `work` on a worker thread, unless any photo job is already running."""
+        if not _one_photo_job.acquire(blocking=False):
+            return False
         with self._lock:
-            if self._state["status"] == "running":
-                return False
-            self._state = {
-                **_IDLE,
-                **self._counters,
-                "status": "running",
-                "phase": self._opening_phase,
-                "started_at": _now(),
-            }
-        threading.Thread(target=self._guarded, args=args, name=self._name, daemon=True).start()
+            self._state = {"status": JobStatus.RUNNING, "phase": self._opening_phase, "message": ""}
+        threading.Thread(target=self._guarded, args=(work,), name=self._name, daemon=True).start()
         return True
 
-    def _run(self, *args: Any) -> None:
-        raise NotImplementedError
-
-    def _guarded(self, *args: Any) -> None:
-        """Run the job, leaving no failure without a state a poll can read."""
+    def _guarded(self, work: Callable[[], None]) -> None:
         try:
-            self._run(*args)
-        except click.exceptions.Exit:
-            # What `authenticate` raises: missing credentials, or a 2FA prompt
-            # with no terminal to answer it on.
-            self._finish("error", NO_SESSION)
-        except Exception as error:  # the thread is the end of the line for it
+            work()
+        except FindMyError as error:
+            self._finish(JobStatus.ERROR, str(error))
+        except Exception as error:  # noqa: BLE001 -- the worker thread is the end of the line
             logger.exception("The %s job failed.", self._name)
-            self._finish("error", f"{type(error).__name__}: {error}")
+            self._finish(JobStatus.ERROR, f"{type(error).__name__}: {error}")
+        finally:
+            _one_photo_job.release()
 
-    def _update(self, **fields: Any) -> None:
+    def _update_phase(self, phase: str) -> None:
         with self._lock:
-            self._state.update(fields)
+            self._state["phase"] = phase
 
-    def _finish(self, status: str, message: str, **fields: Any) -> None:
-        self._update(status=status, phase="", message=message, finished_at=_now(), **fields)
+    def _finish(self, status: JobStatus, message: str) -> None:
+        with self._lock:
+            self._state = {"status": status, "phase": "", "message": message}
+
+
+def plural(count: int, noun: str) -> str:
+    return f"{count:,} {noun}{'' if count == 1 else 's'}"

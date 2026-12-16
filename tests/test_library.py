@@ -11,12 +11,11 @@ from pathlib import Path
 
 import pytest
 
-from icloud_photo_metadata import library
-from icloud_photo_metadata import queries
-from icloud_photo_metadata.library import BackedUpFile
-from icloud_photo_metadata.models import GpsFix
-from icloud_photo_metadata.models import PhotoMetadata
-from icloud_photo_metadata.models import StoredResource
+from src.photos import library
+from src.photos.library import BackedUpFile
+from src.photos.models import GpsFix
+from src.photos.models import PhotoMetadata
+from src.photos.models import StoredResource
 from tests.icloud_factories import CAPTURED_AT
 from tests.icloud_factories import make_photo
 
@@ -120,19 +119,6 @@ def test_an_asset_recovered_from_recently_deleted_comes_back(tmp_path: Path) -> 
         assert row["first_seen_at"] == first_seen
 
 
-def test_a_partial_crawl_only_retires_assets_from_the_albums_it_read_whole(tmp_path: Path) -> None:
-    """Silence about a Library asset means the walk stopped, not that it is gone."""
-    unread = make_photo("id-library", "IMG_1.HEIC", album="Library")
-    emptied = make_photo("id-hidden", "IMG_2.HEIC", album="Hidden")
-
-    with library.library(tmp_path) as conn:
-        library.replace_assets(conn, [unread, emptied])
-        live = library.merge_assets(conn, [], exhaustive_albums=["Hidden"])
-
-        assert live == 1
-        assert [photo.id for photo in library.load_assets(conn, in_icloud_only=True)] == ["id-library"]
-
-
 def test_re_pulling_an_asset_replaces_its_resources_rather_than_adding_to_them(tmp_path: Path) -> None:
     with library.library(tmp_path) as conn:
         library.replace_assets(conn, [make_photo("id-1", "IMG_1.HEIC", live_size=500)])
@@ -198,97 +184,19 @@ def test_a_pull_records_when_it_happened(tmp_path: Path) -> None:
         assert (datetime.now(UTC) - pulled).total_seconds() < 60
 
 
-def test_a_v1_library_is_migrated_rather_than_refused(tmp_path: Path) -> None:
-    """The drive's library is the durable record, so a version bump migrates it.
-
-    v1's single `delete` mark meant what v2 calls `icloud`: free the iCloud copy
-    and keep the drive's. Reading it as `everywhere` would turn a decision about
-    Apple's disk into one about the only remaining copy.
-    """
-    with library.library(tmp_path) as conn:
-        library.replace_assets(conn, [fully_populated()])
-        conn.execute("DROP TABLE marks")
-        conn.executescript("""
-            CREATE TABLE marks (
-                asset_id  TEXT PRIMARY KEY REFERENCES assets(id),
-                mark      TEXT NOT NULL CHECK (mark IN ('delete', 'keep')),
-                marked_at TEXT NOT NULL
-            );
-            INSERT INTO marks VALUES ('asset-1', 'delete', '2026-01-01 00:00:00');
-            PRAGMA user_version=1;
-            """)
-        conn.commit()
-
-    with library.library(tmp_path) as conn:
-        rows = [dict(row) for row in conn.execute("SELECT * FROM marks")]
-
-    assert rows == [
-        {
-            "asset_id": "asset-1",
-            "mark": "icloud",
-            "marked_at": "2026-01-01 00:00:00",
-            "executed_at": None,
-        }
-    ]
-
-
-def test_a_v2_library_keeps_its_marks_and_gains_the_drive_one(tmp_path: Path) -> None:
-    """v3 widens the mark CHECK, which SQLite can only do by rebuilding the table.
-
-    So what this pins is that the rebuild carries the rows over -- a mark is a
-    decision someone made by hand, and losing one silently un-marks a photo.
-    """
-    with library.library(tmp_path) as conn:
-        library.replace_assets(conn, [fully_populated()])
-        conn.execute("DROP TABLE marks")
-        conn.executescript("""
-            CREATE TABLE marks (
-                asset_id    TEXT PRIMARY KEY REFERENCES assets(id),
-                mark        TEXT NOT NULL CHECK (mark IN ('icloud', 'everywhere')),
-                marked_at   TEXT NOT NULL,
-                executed_at TEXT
-            );
-            INSERT INTO marks VALUES ('asset-1', 'everywhere', '2026-01-01 00:00:00', NULL);
-            PRAGMA user_version=2;
-            """)
-        conn.commit()
-
-    with library.library(tmp_path) as conn:
-        assert [dict(row) for row in conn.execute("SELECT * FROM marks")] == [
-            {
-                "asset_id": "asset-1",
-                "mark": "everywhere",
-                "marked_at": "2026-01-01 00:00:00",
-                "executed_at": None,
-            }
-        ]
-        # The point of the rebuild: a mark the old CHECK would have refused.
-        queries.set_mark(conn, "asset-1", queries.DRIVE)
-        assert [row["mark"] for row in queries.pending_marks(conn)] == [queries.DRIVE]
-
-
-def test_a_read_only_open_migrates_a_library_that_is_behind(tmp_path: Path) -> None:
-    """A page view cannot write, and reading v1 rows as v2 would misreport them."""
-    library.connect(tmp_path).close()
+@pytest.mark.parametrize("opener", [library.library, library.reading], ids=["writing", "reading"])
+@pytest.mark.parametrize("offset", [-1, 1], ids=["behind", "ahead"])
+def test_a_library_from_another_schema_refuses_to_open(tmp_path: Path, opener: object, offset: int) -> None:
+    """Reading or writing rows laid out for another version would misread them or corrupt them."""
+    with library.library(tmp_path):
+        pass
     conn = sqlite3.connect(tmp_path / library.LIBRARY_NAME)
-    conn.execute("PRAGMA user_version=1")
+    conn.execute(f"PRAGMA user_version={library.SCHEMA_VERSION + offset}")
     conn.commit()
     conn.close()
 
-    with library.reading(tmp_path) as reader:
-        assert int(reader.execute("PRAGMA user_version").fetchone()[0]) == library.SCHEMA_VERSION
-
-
-def test_a_library_from_another_schema_refuses_to_open(tmp_path: Path) -> None:
-    """Opening it anyway would write rows the older tool cannot read back."""
-    library.connect(tmp_path).close()
-    conn = sqlite3.connect(tmp_path / library.LIBRARY_NAME)
-    conn.execute(f"PRAGMA user_version={library.SCHEMA_VERSION + 1}")
-    conn.commit()
-    conn.close()
-
-    with pytest.raises(library.SchemaMismatch):
-        library.connect(tmp_path)
+    with pytest.raises(library.SchemaMismatch), opener(tmp_path):
+        pass
 
 
 def test_the_dump_restores_a_library_that_can_be_read_back(tmp_path: Path) -> None:

@@ -135,9 +135,10 @@
     was recorded, and one marked <strong>local only</strong> is skipped unless iCloud still holds it. Both
     stay marked, so they are picked up once that is fixed.
   </p>
+  <p class="dialog-error" role="alert" hidden></p>
   <div class="detail-buttons">
     <button type="button" id="prune-cancel" class="btn-floating">Cancel</button>
-    <button type="button" id="prune-go" class="btn-floating btn-danger">Delete</button>
+    <button type="button" id="prune-go" class="btn-floating btn-danger" disabled>Delete</button>
   </div>
 </dialog>
 
@@ -177,6 +178,7 @@
       <button type="button" id="detail-close" class="btn-floating">Close</button>
     </div>
   </header>
+  <p class="dialog-error" role="alert" hidden></p>
   {#- A movie gets the player and a photo gets the image; whichever is not in
       use is hidden, so the figure never holds two things at once. The player's
       poster is the same frame the grid tile shows, which is already cached by

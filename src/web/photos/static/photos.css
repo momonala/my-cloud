@@ -1,5 +1,4 @@
-/* The gallery: a filter bar over a thumbnail grid. Every value here comes from
-   tokens.css, so the page follows the shell rather than theming itself. */
+/* The gallery: a filter bar over a thumbnail grid, in the shell's tokens. */
 
 .photos-page {
   display: grid;
@@ -229,7 +228,7 @@
   height: 20px;
   border-radius: 50%;
   background: rgb(0 0 0 / 0.55);
-  color: #fff;
+  color: var(--color-white);
   filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.45));
 }
 
@@ -352,7 +351,29 @@
 .detail-mark[aria-pressed="true"] {
   background: var(--color-danger);
   border-color: var(--color-danger);
-  color: #ffffff;
+  color: var(--color-white);
+}
+
+/* The button that deletes reads as an ordinary floating button until it is
+   the thing about to be pressed. */
+.btn-danger {
+  color: var(--color-danger);
+  border-color: var(--color-danger);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: var(--color-danger);
+  border-color: var(--color-danger);
+  color: var(--color-white);
+}
+
+.dialog-error {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius);
+  background: var(--color-danger-bg);
+  color: var(--color-danger);
+  font-size: var(--text-sm);
 }
 
 .prune-confirm {

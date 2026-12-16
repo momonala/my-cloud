@@ -3,10 +3,10 @@
 import hashlib
 from pathlib import Path
 
-from icloud_photo_metadata import drive
-from icloud_photo_metadata.drive import media_files
-from icloud_photo_metadata.drive import scan
-from icloud_photo_metadata.drive import sha256
+from src.photos import drive
+from src.photos.drive import media_files
+from src.photos.drive import scan
+from src.photos.drive import sha256
 
 
 def test_drive_clutter_is_not_mistaken_for_media(tmp_path: Path) -> None:
@@ -18,6 +18,7 @@ def test_drive_clutter_is_not_mistaken_for_media(tmp_path: Path) -> None:
         "IMG_2.MOV.part",
         drive.LIBRARY_NAME,
         drive.LIBRARY_NAME + "-journal",
+        drive.DUMP_NAME,
     )
     for name in ("IMG_1.MOV", *clutter):
         (tmp_path / name).write_bytes(b"x")

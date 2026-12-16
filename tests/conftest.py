@@ -73,7 +73,7 @@ def conn(tmp_path):
 def client(tmp_path, monkeypatch):
     """A Flask test client backed by a temp DB, with no background poller."""
     monkeypatch.setattr(core_db, "DB_PATH", tmp_path / "findmy.db")
-    app = create_app(start_poller=False)
+    app = create_app(start_poller=False, photos_dir=None)
     return app.test_client()
 
 

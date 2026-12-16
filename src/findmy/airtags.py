@@ -39,6 +39,7 @@ from findmy import LocationReport
 from findmy import LoginState
 from findmy import TrustedDeviceSecondFactorMethod
 from src.core.db import connection
+from src.core.env import require_credentials
 from src.core.errors import InteractiveAuthRequiredError
 from src.core.errors import TwoFactorRejectedError
 from src.core.errors import UnsupportedPlatformError
@@ -50,7 +51,6 @@ from src.findmy.db import load_tracker_alignment
 from src.findmy.db import save_tracker_alignment
 from src.findmy.tracking import Location
 from src.findmy.tracking import TrackedItem
-from src.findmy.tracking import require_credentials
 
 logger = logging.getLogger(__name__)
 
@@ -289,8 +289,10 @@ def _save_anisette_identity(provider: LocalAnisetteProvider) -> None:
     try:
         if provider.to_json().get("prov_data") is None:
             return
-        provider.to_json(_ANISETTE_STATE)
-        _ANISETTE_STATE.chmod(0o600)
+        descriptor = os.open(_ANISETTE_STATE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(descriptor, 0o600)
+        with open(descriptor, "w") as handle:  # noqa: PTH123 -- Path.open() can't take a raw fd
+            provider.to_json(handle)
     except OSError as error:
         logger.warning("Could not save the anisette identity: %s", error)
 

@@ -1,30 +1,23 @@
-"""Request parsing for the photo routes.
-
-Kept apart from api.py so the routes read as routing. Everything here either
-returns a value the query layer accepts or aborts 400 -- no route decides what
-a bad query string means.
-"""
+"""Request parsing for the photo routes: each returns a value the query layer accepts, or aborts 400."""
 
 from __future__ import annotations
 
 from flask import abort
 from flask import request
 
-from icloud_photo_metadata.queries import MARK_FILTERS
-from icloud_photo_metadata.queries import MARKS
-from icloud_photo_metadata.queries import SORTS
-from icloud_photo_metadata.queries import Filters
+from src.photos.library import Mark
+from src.photos.queries import MARK_FILTERS
+from src.photos.queries import SORTS
+from src.photos.queries import Filters
 from src.web.schemas import json_object_body
 
-_MARK_BODY_SHAPE = "a 'mark' key of " + ", ".join(repr(mark) for mark in MARKS) + ", or null to clear"
+_MARK_BODY_SHAPE = "a 'mark' key of " + ", ".join(repr(str(mark)) for mark in Mark) + ", or null to clear"
+_PRUNE_BODY_SHAPE = "an optional 'mark' key of " + ", ".join(repr(str(mark)) for mark in Mark)
+_FLAG_VALUES = {"1": True, "true": True, "yes": True, "0": False, "false": False, "no": False}
 
 
 def parse_filters() -> Filters:
-    """Build the gallery's filters from the query string.
-
-    An absent parameter is not a filter, so the unfiltered gallery and a
-    filtered one are the same request with fewer keys.
-    """
+    """Build the gallery's filters from the query string; an absent parameter is not a filter."""
     sort = request.args.get("sort", default="newest")
     if sort not in SORTS:
         abort(400, description=f"Unknown sort {sort!r}; expected one of {sorted(SORTS)}.")
@@ -50,7 +43,7 @@ def parse_filters() -> Filters:
     )
 
 
-def parse_mark_payload() -> str | None:
+def parse_mark_payload() -> Mark | None:
     """The mark from a PUT body, or None to clear it.
 
     Raises:
@@ -59,30 +52,27 @@ def parse_mark_payload() -> str | None:
     body = json_object_body(_MARK_BODY_SHAPE)
     if "mark" not in body:
         abort(400, description=f"Body must carry {_MARK_BODY_SHAPE}.")
-    mark = body["mark"]
-    if mark is None:
-        return None
-    if mark not in MARKS:
-        abort(400, description=f"Body must carry {_MARK_BODY_SHAPE}.")
-    return str(mark)
+    return _mark_or_none(body["mark"], _MARK_BODY_SHAPE)
 
 
-def parse_prune_payload() -> str | None:
-    """Which kind of mark a prune should carry out, or None for every kind.
-
-    An absent `mark` is the deliberate default: the button that prunes
-    everything sends no body at all.
+def parse_prune_payload() -> Mark | None:
+    """Which kind of mark a prune carries out: None, for every kind, only from an empty body.
 
     Raises:
-        HTTPException: 400 if the body names a mark this library does not have.
+        HTTPException: 400 if a body is present but is not an object with a valid or absent mark.
     """
-    body = request.get_json(silent=True) or {}
-    mark = body.get("mark") if isinstance(body, dict) else None
-    if mark is None:
+    if not request.get_data():
         return None
-    if mark not in MARKS:
-        abort(400, description=f"Unknown mark {mark!r}; expected one of {list(MARKS)}.")
-    return str(mark)
+    body = json_object_body(_PRUNE_BODY_SHAPE)
+    return _mark_or_none(body.get("mark"), _PRUNE_BODY_SHAPE)
+
+
+def _mark_or_none(value: object, shape: str) -> Mark | None:
+    if value is None:
+        return None
+    if value not in tuple(Mark):
+        abort(400, description=f"Body must carry {shape}.")
+    return Mark(value)
 
 
 def _flag(name: str) -> bool | None:
@@ -90,7 +80,10 @@ def _flag(name: str) -> bool | None:
     raw = request.args.get(name)
     if not raw:
         return None
-    return raw.lower() in ("1", "true", "yes")
+    value = _FLAG_VALUES.get(raw.lower())
+    if value is None:
+        abort(400, description=f"{name} must be true or false, not {raw!r}.")
+    return value
 
 
 def _int(name: str) -> int | None:

@@ -4,8 +4,8 @@ Copies your iCloud photo library onto an external drive so you can delete the or
 get the storage back. Part of [my-cloud](../README.md); read that first for setup and the web shell.
 
 The backup only ever grows. Delete a photo from iCloud and the local copy stays exactly where it is, its
-row marked as no longer in iCloud, and the drive becomes the only place that photo exists. Nothing in
-here deletes anything, from iCloud or from the drive.
+row marked as no longer in iCloud, and the drive becomes the only place that photo exists. The one thing
+that deletes is `prune`, and only what you marked in the gallery.
 
 Photos, videos, GIFs, whatever else Apple stores: all one thing here, an asset with original bytes worth
 keeping. There is no per-type branch anywhere in the code.
@@ -13,41 +13,38 @@ keeping. There is no per-type branch anywhere in the code.
 Once assets are on the drive you can browse and filter them at `/photos` in the web UI. See
 [The gallery](#the-gallery).
 
-This tool never runs on the deploy target, which is why its dependencies sit in a `photos` group that a
-plain `uv sync` skips. It borrows the main app's Apple credentials and session, so a session already
-trusted by `uv run mycloud devices` will not ask for 2FA again.
+It runs only on the machine the drive plugs into. Set `PHOTOS_DIR` in `.env` to the backup directory there;
+unset, as on the Pi, the commands refuse to run and the web app leaves the gallery out. It borrows the main
+app's Apple credentials and session, so a session already trusted by `uv run mycloud devices` will not ask
+for 2FA again. If Apple does want a code, every command says to run `mycloud devices` and stops, rather
+than prompting.
 
 ## Quick start
 
 ```bash
-uv sync --group photos
-
 # What would a download fetch? Counts, sizes, and how the drive compares to iCloud
-uv run --group photos python -m icloud_photo_metadata plan
+uv run mycloud photos plan
 
 # Fetch it
-uv run --group photos python -m icloud_photo_metadata download
+uv run mycloud photos download
 
 # Check the backup is intact. Do this before deleting anything from iCloud
-uv run --group photos python -m icloud_photo_metadata verify
+uv run mycloud photos verify
 
 # What would deleting the marked assets take? Prints the plan and stops
-uv run --group photos python -m icloud_photo_metadata prune
+uv run mycloud photos prune
 
 # Carry it out
-uv run --group photos python -m icloud_photo_metadata prune --yes
+uv run mycloud photos prune --yes
 ```
 
-There is a fifth command, `import-manifest`, which you run once on a drive that predates the database
-and then never again.
-
-Nothing is configurable. The backup directory is `DEFAULT_DIR` in `backup.py`, metadata always refreshes
-before planning, and `verify` always hashes. A flag on any of those would only be a way of getting a
+Only the location is configurable, through `PHOTOS_DIR`. Metadata always refreshes before planning, and
+`verify` always hashes. A flag on any of those would only be a way of getting a
 different answer to the same question.
 
 `plan` and `download` do identical work and differ only in whether they carry it out, so the plan you
-read is the plan that runs. `prune` is the same shape: without `--yes` it prints and stops. Both refresh metadata from iCloud first, which is why neither can ever report
-against a stale view.
+read is the plan that runs. Both refresh metadata from iCloud first, which is why neither can ever report
+against a stale view. `prune` is the same shape: without `--yes` it prints and stops.
 
 Figures throughout come from one real library: **9,711 assets, 26.6 GB of originals**, of which 9,618 are
 eligible for backup. The drive holds 9,619 assets across 9,750 files, since a Live Photo is one asset with
@@ -106,7 +103,7 @@ icloud-backup/
 ## Layout
 
 ```
-icloud_photo_metadata/
+src/photos/
 ├── cli.py                the commands, and every line this package prints
 ├── backup.py             the pipeline: index, plan, apply
 ├── library.py            the database on the drive: schema, connection, every query
@@ -115,8 +112,7 @@ icloud_photo_metadata/
 ├── drive.py              list, stat, hash. Nothing else touches the filesystem
 ├── icloud_source.py      the only module that knows about pyicloud and CloudKit
 ├── pull_metadata.py      refreshing the library's view of iCloud
-├── models.py             what an asset is, independent of how it is stored
-└── migrate_manifest.py   the one-time JSON import. Delete once no drive needs it
+└── models.py             what an asset is, independent of how it is stored
 ```
 
 `eligible`, `build_index`, `build_plan` and `backup_filename` all take plain values and return plain
@@ -210,25 +206,23 @@ than the connection, so a pool only made every dropped connection everybody's pr
 The drive is exFAT and removable. WAL would strand `-wal` and `-shm` files beside the media if it were
 unplugged mid-write, and with exactly one writer its concurrency buys nothing.
 
-### Migrations only for the tables that cannot be re-pulled
+### No migrations
 
 `assets` and `asset_resources` are derived and can always be re-pulled in about 80 s, so a schema change
-there is a rebuild rather than a migration. `files` and `marks` are not derived from anything: what this
-drive holds and what you decided about it exist nowhere else.
+there is a rebuild. `files` and `marks` are not derived from anything: what this drive holds and what you
+decided about it exist nowhere else.
 
-So there is no framework, just `_MIGRATIONS` in `library.py` -- one SQL block per version step, run inside
-the caller's transaction. `PRAGMA user_version` still refuses a library from a version this one cannot
-reach. v1 to v2 split `marks` from a single `delete` into the levels below and added `executed_at`; v2 to
-v3 widened the mark `CHECK` to admit `drive`, which SQLite can only do by rebuilding the table.
+There is one drive, so there is no migration framework. `PRAGMA user_version` makes the code refuse a
+library from any other version, older or newer. A schema change bumps `SCHEMA_VERSION` and ships with a
+one-off upgrade, run once against the drive and then deleted.
 
 **`_SCHEMA` only builds a library, it never reshapes one.** Opening one that is already at
 `SCHEMA_VERSION` runs no DDL, stamps nothing and opens no transaction. The drive is exFAT over USB, and
 re-running the schema means a journal and two fsyncs -- 10 ms typical, just under two seconds at the tail,
 paid once per marked photo by a gallery that opens a connection per click. The cost of that shortcut is
-that every schema change needs a `_MIGRATIONS` step, the additive ones included.
+that every schema change needs that one-off upgrade, the additive ones included.
 
-A read-only open migrates too, by opening a writable connection first. It costs one `user_version` read on
-a page view with nothing to do, and it is what stops the gallery reading v1 rows through v2 code.
+A read-only open checks the version too, so the gallery never reads rows laid out for another one.
 
 ### Failures re-open the session
 
@@ -310,8 +304,9 @@ changed.
 same plan and both refuse the same things, and what each gate checks is the copy that survives it. An
 `iCloud` mark is skipped unless the drive holds every file the library recorded for that asset, at the
 recorded size, hashing to the recorded digest. A `drive` mark is skipped unless iCloud still holds the
-photo, but nothing is hashed: Apple's copy is not ours to verify. A skipped asset stays marked, so fixing
-the reason and re-running picks it up. `Everywhere` is not gated at all: discarding the last copy is the
+photo outside Recently Deleted, asked live just before the drive's copy goes, because the library's view
+is only as fresh as the last pull. Nothing is hashed: Apple's copy is not ours to verify. A skipped asset
+stays marked, so fixing the reason and re-running picks it up. `Everywhere` is not gated at all: discarding the last copy is the
 request.
 
 **A deleted asset goes to Recently Deleted**, where Apple keeps it for 30 days. The prune sets `isDeleted`,
@@ -326,7 +321,8 @@ which is the point of the library being on the drive.
 
 **The gallery's prune runs on a background thread**, the same way the refresh does: each asset costs a
 CloudKit lookup and a write, and verifying one costs a hash off a USB disk, so a few dozen marks already
-outlast a request. `src/web/photos/jobs.py` is what they share.
+outlast a request. `src/web/photos/jobs.py` is what they share, including one lock: both write the library
+and share one iCloud session, so while either runs, starting the other answers 409.
 
 **Thumbnails are built on request and cached under `data/photo-thumbs/`.** 76% of the library is HEIC,
 which only Safari renders, and an original is a 4032×3024 file on a USB disk. Each conversion takes about
@@ -388,9 +384,9 @@ drive.
 ## What is tested
 
 ```bash
-uv run --group photos pytest tests/test_backup.py tests/test_library.py tests/test_drive.py \
-    tests/test_pull_metadata.py tests/test_icloud_source.py tests/test_migrate_manifest.py \
-    tests/test_queries.py tests/test_prune.py tests/test_photos_web.py
+uv run --with pytest --with pytest-cov pytest tests/test_backup.py tests/test_library.py \
+    tests/test_drive.py tests/test_pull_metadata.py tests/test_icloud_source.py tests/test_queries.py \
+    tests/test_prune.py tests/test_photos_web.py
 ```
 
 The decision layer runs on plain values. Fakes are reserved for the two real boundaries, iCloud and the

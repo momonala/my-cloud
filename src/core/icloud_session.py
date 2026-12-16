@@ -24,6 +24,7 @@ piece of its internals to own.
 from __future__ import annotations
 
 import fcntl
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -33,9 +34,8 @@ from pyicloud.session import PyiCloudSession
 
 LOCK_NAME = ".session.lock"
 
-# Patching module-level state twice would nest the wrappers, and every layer
-# takes the lock again.
 _patched = False
+_patching = threading.Lock()
 
 
 @contextmanager
@@ -66,9 +66,14 @@ def harden() -> None:
     every session this process opens rather than one instance.
     """
     global _patched
-    if _patched:
-        return
+    with _patching:
+        if _patched:
+            return
+        _patch()
+        _patched = True
 
+
+def _patch() -> None:
     load = PyiCloudSession._load_session_data
     save = PyiCloudSession._save_session_data
 
@@ -82,4 +87,3 @@ def harden() -> None:
 
     PyiCloudSession._load_session_data = locked_load  # type: ignore[method-assign]
     PyiCloudSession._save_session_data = locked_save  # type: ignore[method-assign]
-    _patched = True
