@@ -18,9 +18,8 @@ Restart=always
 RestartSec=10
 
 # Backstop against the Anisette VM recycling in src/findmy/airtags.py failing, whose
-# failure mode is accumulating VMs rather than a crash. Steady state is ~165 MB;
-# hitting this means that recycling needs looking at. See "Why memory saw-tooths"
-# in docs/find-my.md.
+# failure mode is accumulating VMs rather than a crash. Hitting this means that
+# recycling needs looking at.
 MemoryMax=512M
 
 [Install]
