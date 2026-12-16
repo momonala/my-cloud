@@ -91,7 +91,7 @@ pyicloud rewrites those files on every request.
 - **Migrations.** `data/findmy.db` migrates with Alembic on every boot. Add one with
   `uv run alembic revision -m "..."`, hand-write `upgrade()` with `op.execute`, then
   `uv run alembic upgrade head`. There are no SQLAlchemy models, so `--autogenerate` produces nothing.
-  The photo library has no migrations; it checks `PRAGMA user_version` and refuses a mismatch.
+  The photo library has no migrations: a schema change ships with a one-off script run against the drive.
 - **Telemetry.** `src/core/telemetry.py` calls `spyglass.initialize()` once. Never call it again in the
   same process, or every log line ships twice.
 

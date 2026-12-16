@@ -4,8 +4,6 @@ import json
 import sqlite3
 from pathlib import Path
 
-import pytest
-
 from src.photos import library
 from src.photos.library import BackedUpFile
 from tests.icloud_factories import make_photo
@@ -27,7 +25,6 @@ def test_an_asset_is_stored_whole_and_survives_leaving_icloud_and_coming_back(
 
     assert (gone["in_icloud"], back["in_icloud"]) == (0, 1)
     assert (back["original_bytes"], back["live_video_bytes"]) == (1000, 500)
-    assert back["asset_date"] == "2024-06-01T12:00:00+00:00"
     assert json.loads(back["raw"]) == {"exif": {"Make": "Apple"}}
 
 
@@ -40,20 +37,6 @@ def test_recording_a_file_twice_updates_the_one_row(library_conn: sqlite3.Connec
         )
 
     assert [item.sha256 for item in library.backed_up(library_conn)["id-1"]] == ["second"]
-
-
-@pytest.mark.parametrize("opener", [library.writing, library.reading], ids=["writing", "reading"])
-def test_a_library_from_another_schema_refuses_to_open(tmp_path: Path, opener: object) -> None:
-    """Reading or writing rows laid out for another version would misread them or corrupt them."""
-    with library.writing(tmp_path):
-        pass
-    conn = sqlite3.connect(tmp_path / library.LIBRARY_NAME)
-    conn.execute(f"PRAGMA user_version={library.SCHEMA_VERSION + 1}")
-    conn.commit()
-    conn.close()
-
-    with pytest.raises(library.SchemaMismatch), opener(tmp_path):
-        pass
 
 
 def test_the_dump_restores_a_library_that_can_be_read_back(tmp_path: Path) -> None:

@@ -1,8 +1,21 @@
-import { showError, clearError, showFatalError, showWarning } from "/static/banners.js";
-import { formatBytes, formatDate } from "/static/format.js";
+import { showError, clearError, showFatalError, showWarning, clearWarning } from "/static/banners.js";
 import { fetchJson } from "/static/http.js";
 
 const PRUNE_POLL_MS = 2000;
+
+function formatBytes(bytes) {
+  if (bytes == null) return "—";
+  let size = bytes;
+  for (const unit of ["B", "KB", "MB", "GB"]) {
+    if (size < 1000) return `${size.toFixed(1)} ${unit}`;
+    size /= 1000;
+  }
+  return `${size.toFixed(1)} TB`;
+}
+
+function formatDate(isoString) {
+  return new Date(isoString).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
 
 const form = document.getElementById("filters");
 const grid = document.getElementById("grid");
@@ -99,7 +112,7 @@ function setLoading(loading) {
 
 async function loadPage({ append = false } = {}) {
   const params = currentQuery();
-  params.set("offset", String(append ? nextOffset ?? 0 : 0));
+  params.set("offset", String(append ? nextOffset : 0));
 
   // Abort the older request, or its late answer would overwrite the newer one.
   inFlight?.abort();
@@ -283,8 +296,6 @@ async function pollPrune({ watched = false } = {}) {
     return;
   }
   if (!watched) return;
-  if (state.status === "error") showError(state.message);
-  else showWarning(state.message);
   try {
     await loadFacets();
   } catch (error) {
@@ -292,10 +303,13 @@ async function pollPrune({ watched = false } = {}) {
     return;
   }
   await loadPage();
+  if (state.status === "error") showError(state.message);
+  else showWarning(state.message);
 }
 
 async function startPrune() {
   pruneConfirm.close();
+  clearWarning();
   try {
     await fetchJson("/api/photos/prune", { method: "POST" });
     clearError();
@@ -317,7 +331,6 @@ async function start() {
 }
 
 form.addEventListener("input", () => loadPage());
-form.addEventListener("submit", (event) => event.preventDefault());
 pruneButton.addEventListener("click", askToPrune);
 document.getElementById("prune-cancel").addEventListener("click", () => pruneConfirm.close());
 document.getElementById("prune-go").addEventListener("click", startPrune);

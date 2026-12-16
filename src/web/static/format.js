@@ -36,17 +36,3 @@ export function formatDistance(meters) {
 export function isFiniteCoordinate(value) {
   return typeof value === "number" && Number.isFinite(value);
 }
-
-export function formatBytes(bytes) {
-  if (!bytes) return "—";
-  let size = bytes;
-  for (const unit of ["B", "KB", "MB", "GB"]) {
-    if (size < 1000) return `${size.toFixed(1)} ${unit}`;
-    size /= 1000;
-  }
-  return `${size.toFixed(1)} TB`;
-}
-
-export function formatDate(isoString) {
-  return new Date(isoString).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
-}

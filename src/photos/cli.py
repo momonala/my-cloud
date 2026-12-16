@@ -82,7 +82,10 @@ def download_command() -> None:
 def verify_command() -> None:
     """Hash every file the library records against the drive; refresh the dump only when all pass."""
     directory = _drive()
-    with library.writing(directory) as conn:
+    if not library.exists(directory):
+        typer.echo(f"No library at {directory / library.LIBRARY_NAME}.", err=True)
+        raise typer.Exit(1)
+    with library.reading(directory) as conn:
         backed_up = library.backed_up(conn)
         if not backed_up:
             typer.echo(f"No files recorded in {directory / library.LIBRARY_NAME}.", err=True)

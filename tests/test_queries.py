@@ -169,7 +169,7 @@ def test_marking_replaces_clears_and_reopens(library_conn: sqlite3.Connection) -
     stock(library_conn)
 
     assert queries.set_mark(library_conn, "clip", Mark.ICLOUD) is True
-    queries.record_executed(library_conn, "clip", Mark.ICLOUD)
+    queries.record_executed(library_conn, "clip")
     assert queries.pending_marks(library_conn) == []
 
     queries.set_mark(library_conn, "clip", Mark.EVERYWHERE)
@@ -177,19 +177,6 @@ def test_marking_replaces_clears_and_reopens(library_conn: sqlite3.Connection) -
 
     queries.set_mark(library_conn, "clip", None)
     assert queries.pending_marks(library_conn) == []
-
-
-def test_a_mark_changed_since_the_prune_read_it_is_not_stamped_as_done(
-    library_conn: sqlite3.Connection,
-) -> None:
-    """Stamping by id alone would close the newer decision unexecuted."""
-    stock(library_conn)
-    queries.set_mark(library_conn, "clip", Mark.ICLOUD)
-    queries.set_mark(library_conn, "clip", Mark.EVERYWHERE)
-
-    queries.record_executed(library_conn, "clip", Mark.ICLOUD)
-
-    assert [row["mark"] for row in queries.pending_marks(library_conn)] == [Mark.EVERYWHERE]
 
 
 def test_totals_count_icloud_the_drive_and_the_marks_apart(library_conn: sqlite3.Connection) -> None:

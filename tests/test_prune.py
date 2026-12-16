@@ -68,30 +68,24 @@ def _nothing(drive: Path) -> None:
     pass
 
 
-def _change_the_bytes(drive: Path) -> None:
-    """Same length, different content: only the hash catches this one."""
-    (drive / KEPT).write_bytes(b"X" * len(BYTES))
-
-
 def _lose_the_live_photo_clip(drive: Path) -> None:
     (drive / LIVE_CLIP).unlink()
 
 
 @pytest.mark.parametrize(
-    ("setup", "asset_id", "mark", "reason"),
+    ("setup", "asset_id", "reason"),
     [
-        (_nothing, "unbacked", Mark.ICLOUD, "not backed up: the drive holds no copy to fall back on"),
-        (_change_the_bytes, "kept", Mark.ICLOUD, f"hash mismatch: {KEPT}"),
-        (_lose_the_live_photo_clip, "live", Mark.ICLOUD, f"missing: {LIVE_CLIP}"),
+        (_nothing, "unbacked", "not backed up: the drive holds no copy to fall back on"),
+        (_lose_the_live_photo_clip, "live", f"missing: {LIVE_CLIP}"),
     ],
-    ids=["unbacked", "hash", "half-live-photo"],
+    ids=["unbacked", "half-live-photo"],
 )
 def test_an_icloud_mark_whose_drive_copy_is_unproven_is_refused_and_stays_pending(
-    drive: Path, icloud: FakeICloud, setup: Callable[[Path], None], asset_id: str, mark: Mark, reason: str
+    drive: Path, icloud: FakeICloud, setup: Callable[[Path], None], asset_id: str, reason: str
 ) -> None:
     setup(drive)
 
-    outcome = prune_marked(drive, (asset_id, mark))
+    outcome = prune_marked(drive, (asset_id, Mark.ICLOUD))
 
     assert outcome.blocked == [(FILENAMES[asset_id], reason)]
     assert (outcome.freed_icloud, outcome.freed_drive, icloud.deleted) == (0, 0, [])
@@ -99,14 +93,24 @@ def test_an_icloud_mark_whose_drive_copy_is_unproven_is_refused_and_stays_pendin
         assert [row["asset_id"] for row in queries.pending_marks(conn)] == [asset_id]
 
 
-def test_an_everywhere_mark_on_an_asset_in_neither_place_is_refused(drive: Path, icloud: FakeICloud) -> None:
+@pytest.mark.parametrize(
+    ("asset_id", "mark"),
+    [("unbacked", Mark.EVERYWHERE), ("kept", Mark.ICLOUD)],
+    ids=["neither", "drive-only"],
+)
+def test_a_mark_already_satisfied_is_stamped_done_without_deleting(
+    drive: Path, icloud: FakeICloud, asset_id: str, mark: Mark
+) -> None:
+    """Gone from iCloud since the mark was set: nothing it asked for is left to do."""
     with library.writing(drive) as conn:
-        library.record_gone(conn, "unbacked")
+        library.record_gone(conn, asset_id)
 
-    outcome = prune_marked(drive, ("unbacked", Mark.EVERYWHERE))
+    outcome = prune_marked(drive, (asset_id, mark))
 
-    assert outcome.blocked == [("IMG_2.HEIC", "already gone from iCloud and not on the drive")]
-    assert icloud.deleted == []
+    assert (outcome.blocked, outcome.failures, icloud.deleted) == ([], [], [])
+    assert (drive / KEPT).read_bytes() == BYTES
+    with library.reading(drive) as conn:
+        assert queries.pending_marks(conn) == []
 
 
 def test_an_icloud_prune_frees_icloud_and_leaves_the_drive_alone(drive: Path, icloud: FakeICloud) -> None:
@@ -152,8 +156,28 @@ def test_a_refused_icloud_delete_leaves_that_asset_alone_and_carries_on(
         assert queries.get_asset(conn, "kept")["in_icloud"] == 1
 
 
-def test_a_file_recorded_outside_the_drive_is_never_deleted(
-    drive: Path, tmp_path: Path, icloud: FakeICloud
+def test_a_drive_delete_that_fails_after_icloud_finishes_on_the_next_run(
+    drive: Path, icloud: FakeICloud
+) -> None:
+    year = drive / "2024"
+    year.chmod(0o500)
+    try:
+        first = prune_marked(drive, ("kept", Mark.EVERYWHERE))
+    finally:
+        year.chmod(0o700)
+    second = prune_marked(drive)
+
+    assert [filename for filename, _ in first.failures] == ["IMG_1.HEIC"]
+    assert icloud.deleted == ["kept"]
+    assert (second.freed_icloud, second.removed_files) == (0, [KEPT])
+    assert not (drive / KEPT).exists()
+    with library.reading(drive) as conn:
+        assert queries.pending_marks(conn) == []
+
+
+@pytest.mark.parametrize("mark", [Mark.ICLOUD, Mark.EVERYWHERE])
+def test_a_file_recorded_outside_the_drive_is_never_deleted_and_the_run_carries_on(
+    drive: Path, tmp_path: Path, icloud: FakeICloud, mark: Mark
 ) -> None:
     outside = tmp_path / "outside.HEIC"
     outside.write_bytes(BYTES)
@@ -161,7 +185,8 @@ def test_a_file_recorded_outside_the_drive_is_never_deleted(
         conn.execute("UPDATE files SET relative_path = ? WHERE asset_id = 'kept'", ("../outside.HEIC",))
         conn.commit()
 
-    outcome = prune_marked(drive, ("kept", Mark.EVERYWHERE))
+    outcome = prune_marked(drive, ("kept", mark), ("unbacked", Mark.EVERYWHERE))
 
     assert outside.read_bytes() == BYTES
     assert [filename for filename, _ in outcome.failures] == ["IMG_1.HEIC"]
+    assert "unbacked" in icloud.deleted

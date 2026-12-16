@@ -183,12 +183,12 @@ def pending_marks(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
-def record_executed(conn: sqlite3.Connection, asset_id: str, mark: Mark) -> None:
-    """Stamp a pending mark as carried out, unless it was changed or cleared since the plan read it."""
+def record_executed(conn: sqlite3.Connection, asset_id: str) -> None:
+    """Stamp an asset's pending mark as carried out."""
     with conn:
         conn.execute(
-            "UPDATE marks SET executed_at = ? WHERE asset_id = ? AND mark = ? AND executed_at IS NULL",
-            (library.stamp(datetime.now(UTC)), asset_id, mark),
+            "UPDATE marks SET executed_at = ? WHERE asset_id = ? AND executed_at IS NULL",
+            (library.stamp(datetime.now(UTC)), asset_id),
         )
 
 

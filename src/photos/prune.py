@@ -35,19 +35,19 @@ def prune(conn: sqlite3.Connection, directory: Path, *, api: Any) -> PruneOutcom
     """Carry out every pending mark, one asset at a time.
 
     iCloud goes before the drive, so a failure leaves at least the copy the asset
-    started with. A refused or failed asset stays marked and the run moves on; a
-    mark is stamped executed only once everything it asked for has happened.
+    started with. An iCloud mark is refused unless the drive holds an intact copy. A
+    refused or failed asset stays marked and the run moves on; a mark is stamped
+    executed once nothing it asked for is left, including when that was already so.
     """
     outcome = PruneOutcome()
     held = library.backed_up(conn)
     for row in queries.pending_marks(conn):
         asset_id, mark, in_icloud = row["asset_id"], Mark(row["mark"]), bool(row["in_icloud"])
         files = held.get(asset_id, [])
-        reason = _refusal(mark, in_icloud, files, directory)
-        if reason is not None:
-            outcome.blocked.append((row["filename"], reason))
-            continue
         try:
+            if mark == Mark.ICLOUD and in_icloud and (reason := _no_safe_copy(files, directory)):
+                outcome.blocked.append((row["filename"], reason))
+                continue
             if in_icloud:
                 fetch_asset(api, asset_id).delete()
                 library.record_gone(conn, asset_id)
@@ -58,20 +58,14 @@ def prune(conn: sqlite3.Connection, directory: Path, *, api: Any) -> PruneOutcom
                 library.forget_files(conn, asset_id)
                 outcome.freed_drive += 1
                 outcome.removed_files.extend(item.relative_path for item in files)
-            queries.record_executed(conn, asset_id, mark)
+            queries.record_executed(conn, asset_id)
         except Exception as error:  # noqa: BLE001 -- one asset's failure must not abandon the rest
             outcome.failures.append((row["filename"], f"{type(error).__name__}: {error}"))
     return outcome
 
 
-def _refusal(mark: Mark, in_icloud: bool, files: list[BackedUpFile], directory: Path) -> str | None:
-    """Why this asset must not be deleted, or None if it may be."""
-    if not in_icloud and not files:
-        return "already gone from iCloud and not on the drive"
-    if mark == Mark.EVERYWHERE:
-        return None
-    if not in_icloud:
-        return "already gone from iCloud"
+def _no_safe_copy(files: list[BackedUpFile], directory: Path) -> str | None:
+    """Why the drive's copy cannot stand in for iCloud's, or None if it is intact."""
     if not files:
         return "not backed up: the drive holds no copy to fall back on"
     return next((problem for item in files if (problem := damage(directory, item))), None)

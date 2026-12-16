@@ -80,7 +80,7 @@ def survey(conn: sqlite3.Connection, directory: Path, *, api: Any) -> Survey:
     repairs it.
     """
     photos = sorted(iter_photos(api), key=lambda photo: photo.source_album in NOT_BACKED_UP_ALBUMS)
-    in_icloud = library.replace_assets(conn, list({photo.id: photo for photo in photos}.values()))
+    in_icloud = library.replace_assets(conn, photos)
     files = scan(directory)
     held = library.backed_up(conn)
 

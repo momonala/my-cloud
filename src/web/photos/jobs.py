@@ -37,7 +37,7 @@ class PruneJob:
 
     def is_running(self) -> bool:
         with self._lock:
-            return self._state["status"] == JobStatus.RUNNING
+            return self._state["status"] is JobStatus.RUNNING
 
     def start(self, directory: Path) -> bool:
         """Start a prune on a worker thread; False if one is already running."""

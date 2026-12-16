@@ -17,14 +17,13 @@ from src.photos.models import PhotoMetadata
 
 LIBRARY_NAME = "library.db"
 DUMP_NAME = LIBRARY_NAME + ".dump"
-SCHEMA_VERSION = 1
 
 ORIGINAL = "original"
 ORIGINAL_VIDEO = "original_video"
 
 
 class Mark(StrEnum):
-    """Which copies of an asset a prune deletes. The schema's CHECK on `marks.mark` lists the same."""
+    """Which copies of an asset a prune deletes."""
 
     ICLOUD = "icloud"
     EVERYWHERE = "everywhere"
@@ -55,17 +54,13 @@ CREATE TABLE IF NOT EXISTS files (
 
 CREATE TABLE IF NOT EXISTS marks (
     asset_id    TEXT PRIMARY KEY REFERENCES assets(id),
-    mark        TEXT NOT NULL CHECK (mark IN ('icloud', 'everywhere')),
+    mark        TEXT NOT NULL,
     marked_at   TEXT NOT NULL,
     executed_at TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_assets_date ON assets (asset_date DESC);
 """
-
-
-class SchemaMismatch(RuntimeError):
-    """The library on the drive was written by a different version of this tool."""
 
 
 @dataclass(frozen=True)
@@ -90,11 +85,7 @@ def writing(directory: Path) -> Iterator[sqlite3.Connection]:
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
-        if _schema_version(conn) == 0:
-            conn.executescript(_SCHEMA)
-            conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-            conn.commit()
-        _require_current(conn, directory)
+        conn.executescript(_SCHEMA)
         yield conn
     finally:
         conn.close()
@@ -106,22 +97,9 @@ def reading(directory: Path) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(f"file:{directory / LIBRARY_NAME}?mode=ro", uri=True)
     try:
         conn.row_factory = sqlite3.Row
-        _require_current(conn, directory)
         yield conn
     finally:
         conn.close()
-
-
-def _schema_version(conn: sqlite3.Connection) -> int:
-    return int(conn.execute("PRAGMA user_version").fetchone()[0])
-
-
-def _require_current(conn: sqlite3.Connection, directory: Path) -> None:
-    found = _schema_version(conn)
-    if found != SCHEMA_VERSION:
-        raise SchemaMismatch(
-            f"{directory / LIBRARY_NAME} is schema v{found}, this tool speaks v{SCHEMA_VERSION}."
-        )
 
 
 def replace_assets(conn: sqlite3.Connection, photos: Sequence[PhotoMetadata]) -> int:
@@ -167,7 +145,6 @@ def write_dump(conn: sqlite3.Connection, directory: Path) -> int:
     try:
         with temp.open("w") as out:
             out.writelines(f"{line}\n" for line in conn.iterdump())
-            out.write(f"PRAGMA user_version={SCHEMA_VERSION};\n")
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)

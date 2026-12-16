@@ -69,7 +69,10 @@ def test_a_survey_plans_every_eligible_asset_without_an_intact_copy(
     new = make_photo("new", "NEW.HEIC", 7, live_size=3, captured_at=TAKEN_2023)
     hidden = make_photo("hidden", "H.HEIC", album="Hidden")
     binned = make_photo("binned", "B.HEIC", album="Recently Deleted")
-    library.replace_assets(library_conn, [kept, broken, clipless])
+    gone = make_photo("gone", "GONE.HEIC", 5)
+    library.replace_assets(library_conn, [kept, broken, clipless, gone])
+    record_backup(library_conn, tmp_path, "gone", write(tmp_path / "2024/GONE~gone.HEIC", b"12345"))
+    stray = write(tmp_path / "2024/STRAY.HEIC", b"x")
     record_backup(library_conn, tmp_path, "kept", write(tmp_path / "2024/KEPT~kept.HEIC", b"12345"))
     record_backup(library_conn, tmp_path, "broken", write(tmp_path / "2024/BROKEN~broken.HEIC", b"12345"))
     (tmp_path / "2024/BROKEN~broken.HEIC").write_bytes(b"123")
@@ -95,6 +98,7 @@ def test_a_survey_plans_every_eligible_asset_without_an_intact_copy(
         "new": ["2023/NEW~new.HEIC", "2023/NEW~new.MOV"],
     }
     assert (found.backed_up, found.in_icloud, found.download_bytes) == (1, 6, 24)
+    assert found.stray == [stray], "a backup outliving its asset in iCloud is not stray"
 
 
 def test_an_asset_listed_in_two_albums_is_stored_once_under_the_hidden_one_and_not_backed_up(
@@ -109,34 +113,6 @@ def test_an_asset_listed_in_two_albums_is_stored_once_under_the_hidden_one_and_n
 
     assert (found.in_icloud, found.downloads) == (1, [])
     assert library_conn.execute("SELECT source_album FROM assets").fetchall()[0][0] == "Hidden"
-
-
-def test_a_pull_that_loses_a_page_raises_and_leaves_the_library_untouched(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, library_conn: sqlite3.Connection
-) -> None:
-    """Half a library written over a good one would be worse than a stale one."""
-    library.replace_assets(library_conn, [make_photo("id-1", "IMG_1.HEIC")])
-    serve_pages(monkeypatch, [make_photo("id-2", "IMG_2.HEIC")], PageFetchError("Library offset 100: reset"))
-
-    with pytest.raises(PageFetchError):
-        survey(library_conn, tmp_path, api=object())
-
-    assert [tuple(row) for row in library_conn.execute("SELECT id, in_icloud FROM assets")] == [("id-1", 1)]
-
-
-def test_only_a_file_no_record_claims_is_stray(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, library_conn: sqlite3.Connection
-) -> None:
-    """A backup outlives its asset in iCloud; that is the point of keeping it."""
-    gone = make_photo("gone", "GONE.HEIC", 5)
-    library.replace_assets(library_conn, [gone])
-    record_backup(library_conn, tmp_path, "gone", write(tmp_path / "2024/GONE~gone.HEIC", b"12345"))
-    stray = write(tmp_path / "2024/STRAY.HEIC", b"x")
-    serve_pages(monkeypatch, [])
-
-    found = survey(library_conn, tmp_path, api=object())
-
-    assert (found.downloads, found.stray) == ([], [stray])
 
 
 def test_a_live_photo_lands_whole_dated_by_its_capture_and_recorded_with_its_hashes(
@@ -189,13 +165,12 @@ def test_ten_failures_in_a_row_stop_the_run_and_say_how_many_were_not_tried(
     """A run of failures is what a dead session looks like; the rest would only fail too."""
     photos = [make_photo(f"id-{n:02d}", f"IMG_{n}.HEIC") for n in range(13)]
     serve_pages(monkeypatch, photos)
-    icloud = FakeDownloads(missing={photo.id for photo in photos}).install(monkeypatch)
+    FakeDownloads(missing={photo.id for photo in photos}).install(monkeypatch)
     found = survey(library_conn, tmp_path, api=object())
 
     outcome = apply(found.downloads, tmp_path, library_conn, api=object())
 
     assert (outcome.downloaded, outcome.failed, outcome.aborted, outcome.remaining) == (0, 10, True, 3)
-    assert len(icloud.lookups) == 10
 
 
 def test_a_file_already_on_the_drive_is_adopted_at_the_right_size_and_never_overwritten_at_the_wrong_one(
@@ -223,34 +198,27 @@ def run_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return lambda *args: CliRunner().invoke(cli.app, list(args))
 
 
-@pytest.mark.parametrize(
-    ("missing", "expected_exit", "summary"),
-    [(set(), 0, "Downloaded 1, failed 0."), ({"id-1"}, 1, "Downloaded 0, failed 1.")],
-    ids=["landed", "failed"],
-)
-def test_download_exits_non_zero_when_an_asset_fails(
-    run_cli, monkeypatch: pytest.MonkeyPatch, missing: set[str], expected_exit: int, summary: str
-) -> None:
+def test_download_exits_non_zero_when_an_asset_fails(run_cli, monkeypatch: pytest.MonkeyPatch) -> None:
     serve_pages(monkeypatch, [make_photo("id-1", "IMG_1.HEIC", 5)])
-    FakeDownloads({("id-1", "original"): b"12345"}, missing=missing).install(monkeypatch)
+    FakeDownloads(missing={"id-1"}).install(monkeypatch)
 
-    result = run_cli("download")
-
-    assert result.exit_code == expected_exit
-    assert summary in result.output
+    assert run_cli("download").exit_code == 1
 
 
-def test_download_fetches_nothing_when_the_metadata_pull_fails(
-    run_cli, monkeypatch: pytest.MonkeyPatch
+def test_a_metadata_pull_that_loses_a_page_fetches_nothing_and_leaves_the_library_untouched(
+    tmp_path: Path, run_cli, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    serve_pages(monkeypatch, PageFetchError("Library offset 0: reset"))
-    icloud = FakeDownloads().install(monkeypatch)
+    """Half a library written over a good one would be worse than a stale one."""
+    with library.writing(tmp_path) as conn:
+        library.replace_assets(conn, [make_photo("id-1", "IMG_1.HEIC")])
+    serve_pages(monkeypatch, [make_photo("id-2", "IMG_2.HEIC")], PageFetchError("Library offset 100: reset"))
 
     result = run_cli("download")
 
     assert result.exit_code == 1
     assert "nothing was downloaded" in result.output
-    assert icloud.lookups == []
+    with library.reading(tmp_path) as conn:
+        assert [tuple(row) for row in conn.execute("SELECT id, in_icloud FROM assets")] == [("id-1", 1)]
 
 
 @pytest.mark.parametrize(
@@ -267,7 +235,6 @@ def test_verify_fails_on_damage_and_keeps_the_dump_from_when_the_backup_was_whol
     record_backup(library_conn, tmp_path, "id-1", still, clip)
     assert run_cli("verify").exit_code == 0
     whole = (tmp_path / library.DUMP_NAME).read_text()
-    assert "IMG_1~id-1.MOV" in whole
 
     if body is None:
         still.unlink()

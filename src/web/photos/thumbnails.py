@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from io import BytesIO
 from pathlib import Path
 
 import pillow_heif
@@ -50,63 +51,42 @@ def thumbnail(original: Path, size: str) -> Path:
     if not original.exists():
         raise FileNotFoundError(f"No original at {original}.")
 
-    frame = _poster_frame(original) if original.suffix.lower() in VIDEO_SUFFIXES else None
+    source = BytesIO(_poster_frame(original)) if original.suffix.lower() in VIDEO_SUFFIXES else original
+    try:
+        with Image.open(source) as image:
+            upright = ImageOps.exif_transpose(image)
+            upright.thumbnail((edge, edge))
+            picture = upright.convert("RGB")
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as error:
+        raise UnrenderableAsset(f"{original.name}: {error}") from error
+
     cached.parent.mkdir(parents=True, exist_ok=True)
     handle, partial_name = tempfile.mkstemp(dir=cached.parent, suffix=".part")
     os.close(handle)
     partial = Path(partial_name)
     try:
-        with Image.open(frame or original) as image:
-            upright = ImageOps.exif_transpose(image)
-            upright.thumbnail((edge, edge))
-            upright.convert("RGB").save(partial, "JPEG", quality=_JPEG_QUALITY)
+        picture.save(partial, "JPEG", quality=_JPEG_QUALITY)
         partial.replace(cached)
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError) as error:
-        raise UnrenderableAsset(f"{original.name}: {error}") from error
     finally:
         partial.unlink(missing_ok=True)
-        if frame is not None:
-            frame.unlink(missing_ok=True)
     return cached
 
 
-def _poster_frame(video: Path) -> Path:
-    """The first frame of `video` as a temporary JPEG, or UnrenderableAsset without a usable ffmpeg."""
+def _poster_frame(video: Path) -> bytes:
+    """The first frame of `video` as JPEG bytes, or UnrenderableAsset without a usable ffmpeg."""
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise UnrenderableAsset(f"{video.name}: no ffmpeg on PATH to take a frame from")
-
-    handle, name = tempfile.mkstemp(suffix=".jpg")
-    os.close(handle)
-    frame = Path(name)
+    command = [ffmpeg, "-nostdin", "-loglevel", "error", "-i", str(video)]
+    command += ["-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
     try:
-        result = subprocess.run(
-            [
-                ffmpeg,
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-i",
-                str(video),
-                "-frames:v",
-                "1",
-                "-f",
-                "image2",
-                "-y",
-                str(frame),
-            ],
-            capture_output=True,
-            timeout=_FRAME_TIMEOUT_SECONDS,
-        )
+        result = subprocess.run(command, capture_output=True, timeout=_FRAME_TIMEOUT_SECONDS)
     except (subprocess.TimeoutExpired, OSError) as error:
-        frame.unlink(missing_ok=True)
         raise UnrenderableAsset(f"{video.name}: {error}") from error
-
-    if result.returncode != 0 or not frame.stat().st_size:
+    if result.returncode != 0 or not result.stdout:
         detail = result.stderr.decode(errors="replace").strip() or "no frame came back"
-        frame.unlink(missing_ok=True)
         raise UnrenderableAsset(f"{video.name}: {detail}")
-    return frame
+    return result.stdout
 
 
 def forget(original: Path) -> None:
