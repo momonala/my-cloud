@@ -10,11 +10,13 @@ provisioned session -- so the assertions are about when a new one is built and
 that the old one becomes unreachable.
 """
 
+import json
 import os
 import sqlite3
 import stat
 from datetime import UTC
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -273,3 +275,96 @@ def test_locate_rewrites_account_file_only_when_state_changed(monkeypatch, tmp_p
 
     assert airtags.json.loads(account_file.read_text()) == refreshed
     assert (account_file.stat().st_ino == before_inode) == (refreshed is _STATE)
+
+
+# --------------------------------------------- The device identity Apple issues ----
+
+
+class _IdentityProvider:
+    """A LocalAnisetteProvider that only has to carry, save and restore an identity.
+
+    `prov_data` is the identity: None until Apple has provisioned one.
+    """
+
+    def __init__(self, prov_data: str | None = None, *, libs_path: Path | None = None) -> None:
+        self.prov_data = prov_data
+        self.libs_path = libs_path
+
+    @classmethod
+    def from_json(cls, val: Path, *, libs_path: Path | None = None) -> "_IdentityProvider":
+        return cls(json.loads(val.read_text())["prov_data"], libs_path=libs_path)
+
+    def to_json(self, dst=None):
+        payload = {"type": "aniLocal", "prov_data": self.prov_data}
+        if dst is not None:
+            json.dump(payload, dst)
+        return payload
+
+
+@pytest.fixture
+def identity(monkeypatch, tmp_path: Path) -> Path:
+    """Point the identity file at a scratch path, with a provider that only serialises."""
+    state = tmp_path / "anisette_state.json"
+    monkeypatch.setattr(airtags, "_ANISETTE_STATE", state)
+    monkeypatch.setattr(airtags, "LocalAnisetteProvider", _IdentityProvider)
+    return state
+
+
+@pytest.mark.parametrize(
+    ("prov_data", "saved"),
+    [("issued-by-apple", True), (None, False)],
+    ids=["provisioned", "not_yet_provisioned"],
+)
+def test_only_a_provisioned_identity_is_saved(identity: Path, prov_data: str | None, saved: bool) -> None:
+    """A file of nulls would look like a saved identity and suppress the real one."""
+    airtags._save_anisette_identity(_IdentityProvider(prov_data))
+
+    assert identity.exists() is saved
+    if saved:
+        assert json.loads(identity.read_text())["prov_data"] == "issued-by-apple"
+        # It is the device Apple knows us by, so it is nobody else's to read.
+        assert identity.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize(
+    ("contents", "reused"),
+    [
+        (None, None),
+        (json.dumps({"type": "aniLocal", "prov_data": "issued-by-apple"}), "issued-by-apple"),
+        ("{ this is not json", None),
+    ],
+    ids=["absent", "saved", "unreadable"],
+)
+def test_a_saved_identity_is_reused_and_anything_else_provisions_afresh(
+    identity: Path, contents: str | None, reused: str | None
+) -> None:
+    """Provisioning on every retry gets the account throttled; a bad file must not fail the login."""
+    if contents is not None:
+        identity.write_text(contents)
+
+    assert airtags._login_anisette().prov_data == reused
+
+
+def test_a_login_that_fails_after_provisioning_still_keeps_the_identity(
+    identity: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Apple can answer the login with a 503 after issuing the identity; the retry must reuse it."""
+
+    class _FailingAccount:
+        def __init__(self, provider: _IdentityProvider) -> None:
+            self.provider = provider
+
+        def login(self, username: str, password: str) -> None:
+            self.provider.prov_data = "issued-by-apple"
+            raise RuntimeError("503 from GSA")
+
+    monkeypatch.setattr(airtags, "_ACCOUNT_FILE", tmp_path / "findmy_account.json")
+    monkeypatch.setattr(airtags, "SESSION_DIR", tmp_path)
+    monkeypatch.setattr(airtags, "is_macos_14_plus", lambda: True)
+    monkeypatch.setattr(airtags, "require_credentials", lambda: ("user", "password"))
+    monkeypatch.setattr(airtags, "AppleAccount", _FailingAccount)
+
+    with pytest.raises(RuntimeError, match="503"):
+        airtags._ensure_session()
+
+    assert json.loads(identity.read_text())["prov_data"] == "issued-by-apple"

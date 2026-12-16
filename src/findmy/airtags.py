@@ -39,6 +39,7 @@ from findmy import LocationReport
 from findmy import LoginState
 from findmy import TrustedDeviceSecondFactorMethod
 from src.core.db import connection
+from src.core.env import require_credentials
 from src.core.errors import InteractiveAuthRequiredError
 from src.core.errors import TwoFactorRejectedError
 from src.core.errors import UnsupportedPlatformError
@@ -50,13 +51,15 @@ from src.findmy.db import load_tracker_alignment
 from src.findmy.db import save_tracker_alignment
 from src.findmy.tracking import Location
 from src.findmy.tracking import TrackedItem
-from src.findmy.tracking import require_credentials
 
 logger = logging.getLogger(__name__)
 
 _ACCOUNT_FILE = SESSION_DIR / "findmy_account.json"
 _ANISETTE_LIBS = SESSION_DIR / "ani_libs.bin"
 _anisette_libs = RamMirror(SESSION_DIR, "anisette", (_ANISETTE_LIBS.name,), overwrite=False)
+# The virtual device identity Apple's provisioning service issued us. Kept apart
+# from `_ACCOUNT_FILE` because it outlives a failed login: see `_login_anisette`.
+_ANISETTE_STATE = SESSION_DIR / "anisette_state.json"
 # Holds each tracker's master key in plaintext, so it stays owner-read-only and
 # inside the git-ignored session directory. Anyone with this file can locate
 # these trackers; delete it to fall back to reading the Keychain. Read-only on
@@ -226,8 +229,15 @@ def _ensure_session() -> None:
         raise UnsupportedPlatformError(_UNSUPPORTED_PLATFORM_MSG)
 
     username, password = require_credentials()
-    account = AppleAccount(LocalAnisetteProvider(libs_path=_ANISETTE_LIBS))
-    if account.login(username, password) == LoginState.REQUIRE_2FA:
+    provider = _login_anisette()
+    account = AppleAccount(provider)
+    try:
+        state = account.login(username, password)
+    finally:
+        # Logging in is what provisions the identity, and it can fail after doing so.
+        _save_anisette_identity(provider)
+
+    if state == LoginState.REQUIRE_2FA:
         if not sys.stdin.isatty():
             raise InteractiveAuthRequiredError(
                 "Apple requires a 2FA code, but there is no terminal to prompt on. "
@@ -245,6 +255,38 @@ def _ensure_session() -> None:
         method.submit(typer.prompt("Enter the 2FA code sent to your trusted device"))
 
     account.to_json(_ACCOUNT_FILE)
+
+
+def _login_anisette() -> LocalAnisetteProvider:
+    """The provider, carrying the device identity an earlier run was issued.
+
+    A provider built without saved state provisions a new virtual device with Apple,
+    and doing that on every attempt gets the account throttled. Only the first login
+    comes here; after that the identity travels inside `_ACCOUNT_FILE`.
+    """
+    if _ANISETTE_STATE.exists():
+        try:
+            return LocalAnisetteProvider.from_json(_ANISETTE_STATE, libs_path=_ANISETTE_LIBS)
+        except (OSError, ValueError, KeyError, AssertionError):
+            logger.warning("Could not read %s; provisioning a new identity.", _ANISETTE_STATE.name)
+    return LocalAnisetteProvider(libs_path=_ANISETTE_LIBS)
+
+
+def _save_anisette_identity(provider: LocalAnisetteProvider) -> None:
+    """Save the identity, if there is one yet, so the next attempt reuses it.
+
+    `to_json` yields no provisioning data until the provider has actually been
+    used, which writing a file full of nulls would then hide.
+    """
+    try:
+        if provider.to_json().get("prov_data") is None:
+            return
+        descriptor = os.open(_ANISETTE_STATE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(descriptor, 0o600)
+        with open(descriptor, "w") as handle:  # noqa: PTH123 -- Path.open() can't take a raw fd
+            provider.to_json(handle)
+    except OSError as error:
+        logger.warning("Could not save the anisette identity: %s", error)
 
 
 _event_loop: asyncio.AbstractEventLoop | None = None
@@ -268,7 +310,7 @@ _anisette_provider: LocalAnisetteProvider | None = None
 _anisette_uses = 0
 # Header generations per provider before the VM is rebuilt. Each generation
 # leaks ~40-50 kB of emulator JIT buffer; 200 caps that at ~10 MB for the price
-# of one rebuild every few hours. See "Why RAM saw-tooths" in README.md.
+# of one rebuild every few hours.
 _ANISETTE_MAX_USES = 200
 
 
@@ -283,8 +325,7 @@ def _get_anisette_provider(state: dict[str, Any]) -> LocalAnisetteProvider:
     Both teardown lines are required, and dropping either makes memory worse
     than no recycling -- `Closable.__del__` resurrects a collected provider onto
     the shared event loop, and the VM is only reachable through a reference
-    cycle the counts-based collector will not trigger on. See "Why RAM
-    saw-tooths" in README.md.
+    cycle the counts-based collector will not trigger on.
     """
     global _anisette_provider, _anisette_uses
     if _anisette_provider is not None and _anisette_uses >= _ANISETTE_MAX_USES:

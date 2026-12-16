@@ -7,6 +7,13 @@
   box-sizing: border-box;
 }
 
+/* The attribute means "not in the page", and any rule setting `display` on a
+   class the element also carries would otherwise beat the UA's `display: none`
+   and put it back on screen. */
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   height: 100%;
@@ -353,17 +360,6 @@ input:focus-visible {
   min-height: 0;
   overflow-y: auto;
   padding: var(--space-5) var(--space-4);
-}
-
-.page-inner {
-  max-width: 900px;
-  margin: 0 auto;
-}
-
-.page-title {
-  margin: 0 0 var(--space-5);
-  font-size: 1.5rem;
-  font-weight: 600;
 }
 
 @media (max-width: 640px) {

@@ -110,10 +110,6 @@
   transition: opacity var(--duration-fast) var(--ease-smooth-out);
 }
 
-:where(.empty-state, .list-empty)[hidden] {
-  display: none;
-}
-
 @starting-style {
   .empty-state:not([hidden]) {
     opacity: 0;

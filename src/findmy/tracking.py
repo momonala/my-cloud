@@ -19,9 +19,6 @@ from rich.table import Table
 
 from src.core.env import HOME_LATITUDE
 from src.core.env import HOME_LONGITUDE
-from src.core.env import ICLOUD_PASSWORD
-from src.core.env import ICLOUD_USERNAME
-from src.core.errors import MissingCredentialsError
 
 _console = Console()
 _EARTH_RADIUS_M = 6_371_008.8
@@ -66,18 +63,6 @@ class SortKey(str, enum.Enum):
     NAME = "name"
     DISTANCE = "distance"
     AGE = "age"
-
-
-def require_credentials() -> tuple[str, str]:
-    """Return the iCloud username and password.
-
-    Raises:
-        MissingCredentialsError: If either is unset. Callers decide how to
-            report it -- see src/core/errors.py for why this isn't a `typer.Exit`.
-    """
-    if not ICLOUD_USERNAME or not ICLOUD_PASSWORD:
-        raise MissingCredentialsError("Set ICLOUD_USERNAME and ICLOUD_PASSWORD in .env first.")
-    return ICLOUD_USERNAME, ICLOUD_PASSWORD
 
 
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:

@@ -1,4 +1,4 @@
-"""Single entry point for Find My lookups: `uv run mycloud <command>`.
+"""Single entry point: `uv run mycloud <command>`, with the photo backup under `mycloud photos`.
 
 Presentation lives here; src/findmy/devices.py and src/findmy/airtags.py just return
 `list[TrackedItem]`, so every command shares the same sorting and output paths.
@@ -25,8 +25,12 @@ from src.findmy.tracking import TrackedItem
 from src.findmy.tracking import items_to_json
 from src.findmy.tracking import render_items
 from src.findmy.tracking import sort_items
+from src.photos.cli import app as photos_app
 
-app = typer.Typer(help="Find My: locate iCloud devices and AirTags.", no_args_is_help=True)
+app = typer.Typer(
+    help="Personal iCloud tools: Find My devices and AirTags, and the photo backup.", no_args_is_help=True
+)
+app.add_typer(photos_app, name="photos")
 
 _SortOption = typer.Option(SortKey.DISTANCE, "--sort", help="Order results by this field.")
 _JsonOption = typer.Option(False, "--json", help="Emit JSON instead of a table.")

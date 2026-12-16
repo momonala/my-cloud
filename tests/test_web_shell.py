@@ -1,4 +1,4 @@
-"""Tests for the shell: the root redirect, the nav, and the shared routes.
+"""Tests for the shell: the nav and the shared routes.
 
 Everything here is what a page gets for free by extending base.html --
 nothing in it should know about Find My beyond its entry in src/web/nav.py.
@@ -6,8 +6,10 @@ nothing in it should know about Find My beyond its entry in src/web/nav.py.
 
 import re
 
+import src.core.db as core_db
 import src.web.app as app_module
 import src.web.tiles as tiles
+from src.web.app import create_app
 
 
 def _current_nav_link(body: str) -> str | None:
@@ -16,13 +18,26 @@ def _current_nav_link(body: str) -> str | None:
     return match.group(1) if match else None
 
 
-def test_the_root_redirects_to_find_my(client):
+def test_with_the_photo_drive_the_nav_links_the_photos_page(tmp_path, monkeypatch):
+    monkeypatch.setattr(core_db, "DB_PATH", tmp_path / "findmy.db")
+    body = create_app(start_poller=False, photos_dir=tmp_path).test_client().get("/findmy").data.decode()
+    assert 'href="/photos"' in body
+
+
+def test_without_the_photo_drive_there_is_no_photos_page(client):
+    assert client.get("/photos").status_code == 404
+    assert client.get("/api/photos/assets").status_code == 404
+    assert 'href="/photos"' not in client.get("/findmy").data.decode()
+
+
+def test_the_root_opens_the_first_page(client):
+    """There is no landing page; Find My is the page every install has."""
     response = client.get("/")
     assert response.status_code == 302
     assert response.headers["Location"] == "/findmy"
 
 
-def test_a_feature_page_marks_its_own_nav_entry_instead(client):
+def test_a_feature_page_marks_its_own_nav_entry(client):
     assert _current_nav_link(client.get("/findmy").data.decode()) == "/findmy"
 
 

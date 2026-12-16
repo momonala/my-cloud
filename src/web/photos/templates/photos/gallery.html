@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% block title %}Photos{% endblock %}
+
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('photos.static', filename='photos.css') }}">
+{% endblock %}
+
+{% block content %}
+<main class="page photos-page">
+  <h1 class="visually-hidden">Photos</h1>
+  <p id="library-summary" class="photos-summary" hidden></p>
+  <p id="result-count" class="photos-summary" role="status" hidden></p>
+
+  <div class="photos-toolbar">
+    <form id="filters" class="photos-filters" aria-label="Filter the library">
+      <select name="year" class="dialog-select filter-control" aria-label="Year">
+        <option value="">Year (any)</option>
+      </select>
+      <select name="album" class="dialog-select filter-control" aria-label="Album">
+        <option value="">Album (any)</option>
+      </select>
+      <select name="type" class="dialog-select filter-control" aria-label="Kind">
+        <option value="">Kind (any)</option>
+      </select>
+      <select name="min_bytes" class="dialog-select filter-control" aria-label="Minimum file size">
+        <option value="">Any size</option>
+        <option value="1000000">1 MB or more</option>
+        <option value="5000000">5 MB or more</option>
+        <option value="10000000">10 MB or more</option>
+        <option value="20000000">20 MB or more</option>
+      </select>
+      <select name="sort" class="dialog-select filter-control" aria-label="Sort order">
+        <option value="newest">Newest first</option>
+        <option value="largest">Largest first</option>
+      </select>
+      <select name="mark" class="dialog-select filter-control" aria-label="Marked to delete from">
+        <option value="">Delete from (any)</option>
+        <option value="any">Marked: anywhere</option>
+        <option value="icloud">Marked: iCloud</option>
+        <option value="everywhere">Marked: everywhere</option>
+      </select>
+    </form>
+
+    <div class="photos-toolbar-actions">
+      <button type="button" id="prune" class="btn-floating btn-danger" aria-busy="false" hidden></button>
+    </div>
+  </div>
+
+  <ul id="grid" class="photo-grid" aria-busy="false"></ul>
+
+  <div class="grid-footer">
+    <button type="button" id="load-more" class="btn-floating" hidden>Show more</button>
+    <p id="grid-empty" class="photos-summary" hidden>Nothing matches those filters.</p>
+  </div>
+</main>
+
+<dialog id="prune-confirm" class="app-dialog" aria-labelledby="prune-confirm-title">
+  <h2 id="prune-confirm-title" class="dialog-section-title">Delete what is marked?</h2>
+  <p id="prune-confirm-count"></p>
+  <p class="photos-summary">
+    iCloud deletions sit in Recently Deleted for 30 days; deletions from the drive are permanent.
+  </p>
+  <div class="dialog-actions">
+    <button type="button" id="prune-cancel" class="btn-floating">Cancel</button>
+    <button type="button" id="prune-go" class="btn-floating btn-danger">Delete</button>
+  </div>
+</dialog>
+
+<dialog id="detail" class="app-dialog photo-detail" aria-labelledby="detail-title">
+  <header class="detail-header">
+    <h2 id="detail-title"></h2>
+    <div class="detail-buttons">
+      <div class="detail-marks" role="group" aria-label="Delete from">
+        <span class="detail-marks-label">Delete from:</span>
+        <button type="button" class="btn-floating detail-mark" data-mark="icloud" aria-pressed="false"
+                title="Free iCloud, keep the drive's copy">iCloud</button>
+        <button type="button" class="btn-floating detail-mark" data-mark="everywhere" aria-pressed="false"
+                title="Delete from iCloud and the drive">Everywhere</button>
+      </div>
+      <button type="button" id="detail-close" class="btn-floating">Close</button>
+    </div>
+  </header>
+  <p class="error-banner" role="alert" hidden></p>
+  <figure class="detail-figure">
+    <img id="detail-image" alt="">
+    <video id="detail-video" controls playsinline preload="metadata" hidden></video>
+    {#- `<video>` fallback content only shows where the element is unsupported,
+        not for a codec it cannot decode (HEVC .MOV). -#}
+    <p id="detail-video-error" class="photos-summary" hidden>
+      This browser cannot play this file.
+    </p>
+  </figure>
+  <div id="detail-meta" class="detail-meta"></div>
+</dialog>
+{% endblock %}
+
+{% block scripts %}
+<script type="module" src="{{ url_for('photos.static', filename='gallery.js') }}"></script>
+{% endblock %}

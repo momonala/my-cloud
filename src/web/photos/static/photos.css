@@ -1,0 +1,241 @@
+.photos-page {
+  display: grid;
+  gap: var(--space-3);
+  align-content: start;
+}
+
+.photos-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.photos-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.photos-summary {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+.photos-filters {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  /* `overflow-x: auto` also clips vertically, which would crop focus rings. */
+  padding-block: var(--space-1);
+}
+
+.filter-control {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 6rem;
+  max-width: 11rem;
+  font-size: var(--text-sm);
+  padding: var(--space-1) var(--space-2);
+}
+
+.photo-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+  gap: var(--space-2);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.photo-card {
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--color-surface);
+}
+
+.photo-card[data-mark] {
+  outline: 2px solid var(--color-danger);
+  outline-offset: -2px;
+}
+
+.photo-button {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.photo-frame,
+.photo-placeholder {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 1;
+  overflow: hidden;
+  background: var(--color-bg);
+}
+
+.photo-placeholder {
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+}
+
+.photo-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.photo-caption {
+  padding: var(--space-1) var(--space-2) var(--space-2);
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.grid-footer {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-4) 0;
+}
+
+.photo-detail {
+  width: min(96vw, 1440px);
+  height: min(94vh, 1000px);
+  max-width: none;
+  max-height: none;
+  overflow: hidden;
+}
+
+/* Scoped to [open]: an unconditional `display` overrides the browser's
+   `display: none` and leaves the closed dialog on the page, swallowing clicks. */
+.photo-detail[open] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 21rem;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: var(--space-3) var(--space-4);
+}
+
+.photo-detail h2 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.detail-header {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.detail-buttons {
+  display: flex;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.detail-marks {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.detail-marks-label {
+  font-size: var(--text-sm);
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+
+.btn-danger {
+  color: var(--color-danger);
+  border-color: var(--color-danger);
+}
+
+.detail-mark[aria-pressed="true"],
+.btn-danger:hover:not(:disabled) {
+  background: var(--color-danger);
+  border-color: var(--color-danger);
+  color: var(--color-white);
+}
+
+/* Absolutely placed media rather than `max-height: 100%`: a percentage height
+   against a `1fr` grid row is not resolved by every engine. */
+.detail-figure {
+  margin: 0;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  background: var(--color-bg);
+  border-radius: var(--radius);
+}
+
+.detail-figure > p {
+  padding: var(--space-4);
+}
+
+.detail-figure img,
+.detail-figure video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  border-radius: var(--radius);
+}
+
+.detail-meta {
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: var(--space-2);
+}
+
+.detail-facts {
+  display: grid;
+  grid-template-columns: minmax(6rem, auto) 1fr;
+  gap: var(--space-1) var(--space-3);
+  margin: 0;
+  font-size: var(--text-sm);
+}
+
+.detail-facts dt {
+  color: var(--color-text-muted);
+}
+
+.detail-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.detail-raw {
+  margin: var(--space-4) 0 0;
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--color-text-muted);
+}
+
+@media (max-width: 860px) {
+  .photo-detail[open] {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 2fr) minmax(0, 1fr);
+  }
+}

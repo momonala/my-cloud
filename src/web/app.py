@@ -7,6 +7,7 @@ migrations, the tile cache prune, and the background poller.
 """
 
 import atexit
+from pathlib import Path
 
 from flask import Flask
 from flask import jsonify
@@ -17,6 +18,7 @@ from flask.typing import ResponseReturnValue
 import src.core.telemetry  # noqa: F401  -- imported for its side effect: wires stdout + Spyglass logging
 from src.core.db import init_db
 from src.core.env import MAPTILER_API_KEY
+from src.core.env import PHOTOS_DIR
 from src.findmy.poller import start_background_poller
 from src.maps.google_tiles import is_configured as google_tiles_configured
 from src.maps.google_tiles import offered_map_types
@@ -27,13 +29,14 @@ from src.web.findmy import pages as findmy_pages
 from src.web.nav import NAV_ITEMS
 
 
-def create_app(*, start_poller: bool = True) -> Flask:
+def create_app(*, start_poller: bool = True, photos_dir: Path | None = PHOTOS_DIR) -> Flask:
     """Build the Flask app, wiring up the DB schema and (optionally) the poller.
 
     `start_poller=False` is for tests -- it lets them seed a temp DB directly and
     hit the routes without a background thread racing real network calls -- and
     for deployments that run `mycloud poll` as its own process, so that exactly
-    one process writes to the database.
+    one process writes to the database. The photos pages exist only with a
+    `photos_dir`, the machine the backup drive plugs into.
     """
     init_db()
     if google_tiles_configured():
@@ -44,6 +47,14 @@ def create_app(*, start_poller: bool = True) -> Flask:
     app.register_blueprint(tiles.bp)
     app.register_blueprint(findmy_pages.bp)
     app.register_blueprint(findmy_api.bp)
+    if photos_dir is not None:
+        # Imported only here, so a machine without the drive never loads Pillow or the photo stack.
+        from src.web.photos import api as photos_api
+        from src.web.photos import pages as photos_pages
+
+        app.config["PHOTOS_DIR"] = photos_dir
+        app.register_blueprint(photos_pages.bp)
+        app.register_blueprint(photos_api.bp)
 
     if start_poller:
         stop_event = start_background_poller()
@@ -55,11 +66,11 @@ def create_app(*, start_poller: bool = True) -> Flask:
     @app.context_processor
     def inject_nav() -> dict[str, object]:
         """Every template renders the same nav, so no view has to pass it."""
-        return {"nav_items": NAV_ITEMS}
+        return {"nav_items": [item for item in NAV_ITEMS if item.endpoint in app.view_functions]}
 
     @app.get("/")
     def home() -> ResponseReturnValue:
-        """Find My is the only page, so the root goes straight to it."""
+        """Find My is the page every install has, so the root opens it."""
         return redirect(url_for("findmy.page"))
 
     @app.get("/dashboard")

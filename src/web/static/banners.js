@@ -30,3 +30,7 @@ export function showFatalError(message) {
 export function showWarning(message) {
   show(warningEl, message);
 }
+
+export function clearWarning() {
+  warningEl.hidden = true;
+}
