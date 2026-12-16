@@ -18,7 +18,7 @@ from src.photos.models import PhotoMetadata
 
 LIBRARY_NAME = "library.db"
 DUMP_NAME = LIBRARY_NAME + ".dump"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 1
 
 ORIGINAL = "original"
 LIVE_VIDEO = "live_video"

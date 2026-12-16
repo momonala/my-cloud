@@ -150,7 +150,7 @@ def test_a_library_from_another_schema_refuses_to_open(tmp_path: Path, opener: o
     with library.library(tmp_path):
         pass
     conn = sqlite3.connect(tmp_path / library.LIBRARY_NAME)
-    conn.execute(f"PRAGMA user_version={library.SCHEMA_VERSION - 1}")
+    conn.execute(f"PRAGMA user_version={library.SCHEMA_VERSION + 1}")
     conn.commit()
     conn.close()
 
