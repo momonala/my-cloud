@@ -61,9 +61,9 @@ pyicloud rewrites those files on every request.
 
 ## Configuration
 
-- `pyproject.toml` `[tool.config]`: home coordinates, port, Spyglass host. Read back with
-  `uv run config --all`.
-- `.env` (git-ignored, see `.env.example`): Apple credentials, optional map and Telegram keys,
+- `pyproject.toml` `[tool.config]`: port, Spyglass host. Read back with `uv run config --all`.
+- `.env` (git-ignored, see `.env.example`): `HOME_LATITUDE`/`HOME_LONGITUDE` (required: the point
+  every distance is measured from), Apple credentials, optional map and Telegram keys,
   `API_WRITE_TOKEN`, and `PHOTOS_DIR` on the machine the drive plugs into. Quote the password:
   `python-dotenv` reads an unquoted `#` as a comment.
 - Find My write routes are open by default, fine on the localhost address `serve` binds to. Set
@@ -118,5 +118,5 @@ it in `src/web/app.py`.
 ## Development
 
 ```bash
-./test-and-lint.sh    # pytest, black --check, ruff check
+./test-and-lint.sh    # pytest, ruff format --check, ruff check
 ```
