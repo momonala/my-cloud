@@ -16,9 +16,17 @@ _IGNORED_NAMES = frozenset({".DS_Store", LIBRARY_NAME, LIBRARY_NAME + "-journal"
 _IGNORED_SUFFIXES = frozenset({".aae", ".part"})
 
 
+def on_drive(directory: Path, relative_path: str) -> Path:
+    """Resolve a library path against the drive, raising ValueError for one that points outside it."""
+    resolved = (directory / relative_path).resolve()
+    if not resolved.is_relative_to(directory.resolve()):
+        raise ValueError(f"{relative_path} is not on the drive at {directory}")
+    return resolved
+
+
 def damage(directory: Path, item: BackedUpFile) -> str | None:
     """What is wrong with one file the library records, or None if its bytes are as recorded."""
-    path = directory / item.relative_path
+    path = on_drive(directory, item.relative_path)
     if not path.exists():
         return f"missing: {item.relative_path}"
     found = path.stat().st_size

@@ -14,31 +14,21 @@ from src.photos import library
 from src.photos.icloud_source import TRASH_ALBUM
 from src.photos.library import Mark
 
-_RESOURCES = "LEFT JOIN asset_resources r ON r.asset_id = a.id AND r.kind = 'original'"
 _FILES = "LEFT JOIN files f ON f.asset_id = a.id AND f.kind = 'original'"
 # Pending marks only: an executed one stays as history but is no longer a decision.
 _MARKS = "LEFT JOIN marks m ON m.asset_id = a.id AND m.executed_at IS NULL"
 
-_JOINS = f"FROM assets a {_RESOURCES} {_FILES} {_MARKS}"
+_JOINS = f"FROM assets a {_FILES} {_MARKS}"
 
-# No generated columns here: each runs json_extract over the exif blob, row by row.
 _GRID_ROW = f"""
-SELECT a.id, a.filename, a.asset_date, a.in_icloud, a.duration_seconds,
-       r.size_bytes AS original_bytes, f.relative_path, m.mark
-{_JOINS}
-"""
-
-_DETAIL_ROW = f"""
-SELECT a.*, r.width, r.height, r.size_bytes AS original_bytes, f.relative_path, m.mark
+SELECT a.id, a.filename, a.asset_date, a.in_icloud, a.duration_seconds, a.original_bytes,
+       f.relative_path, m.mark
 {_JOINS}
 """
 
 SORTS: dict[str, str] = {
     "newest": "a.asset_date DESC, a.id DESC",
-    "oldest": "a.asset_date ASC, a.id ASC",
-    "largest": "r.size_bytes DESC NULLS LAST, a.id DESC",
-    "smallest": "r.size_bytes ASC NULLS LAST, a.id DESC",
-    "longest": "a.duration_seconds DESC NULLS LAST, a.id DESC",
+    "largest": "a.original_bytes DESC NULLS LAST, a.id DESC",
 }
 
 # The filter value for "marked, any way"; not a mark an asset can carry.
@@ -58,11 +48,9 @@ class Filters:
 
     album: str | None = None
     item_type: str | None = None
-    camera_model: str | None = None
     year: int | None = None
     mark: str | None = None
     min_bytes: int | None = None
-    min_duration: float | None = None
     sort: str = "newest"
 
 
@@ -85,7 +73,7 @@ def search(conn: sqlite3.Connection, filters: Filters, *, offset: int = 0) -> Pa
     """One page of assets, newest first unless `filters.sort` says otherwise."""
     where, params = _where(filters)
     tally = conn.execute(
-        f"SELECT count(*) AS total, coalesce(sum(r.size_bytes), 0) AS total_bytes {_JOINS} {where}",
+        f"SELECT count(*) AS total, coalesce(sum(a.original_bytes), 0) AS total_bytes {_JOINS} {where}",
         params,
     ).fetchone()
     rows = conn.execute(
@@ -113,10 +101,6 @@ def facets(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
         ]
 
     return {
-        "cameras": counts(
-            f"SELECT a.camera_model AS value, count(*) AS n {grid}"
-            " AND a.camera_model IS NOT NULL GROUP BY 1 ORDER BY n DESC"
-        ),
         "years": counts(
             f"SELECT substr(a.asset_date, 1, 4) AS value, count(*) AS n {grid} GROUP BY 1 ORDER BY 1 DESC"
         ),
@@ -130,16 +114,15 @@ def totals(conn: sqlite3.Connection) -> dict[str, int]:
     row = conn.execute(f"""
         SELECT count(*) AS assets,
                coalesce(sum(a.in_icloud), 0) AS in_icloud,
-               coalesce(sum(r.size_bytes), 0) AS bytes,
-               coalesce(sum(CASE WHEN a.in_icloud THEN r.size_bytes END), 0) AS in_icloud_bytes,
+               coalesce(sum(a.original_bytes), 0) AS bytes,
+               coalesce(sum(CASE WHEN a.in_icloud THEN a.original_bytes END), 0) AS in_icloud_bytes,
                count(f.relative_path) AS on_disk,
                coalesce(sum(f.size_bytes), 0) AS on_disk_bytes
-        FROM assets a {_RESOURCES} {_FILES}
+        FROM assets a {_FILES}
         """).fetchone()
     marked = conn.execute("""
-        SELECT count(*) AS n, coalesce(sum(r.size_bytes), 0) AS bytes
-        FROM marks m
-        LEFT JOIN asset_resources r ON r.asset_id = m.asset_id AND r.kind = 'original'
+        SELECT count(*) AS n, coalesce(sum(a.original_bytes), 0) AS bytes
+        FROM marks m JOIN assets a ON a.id = m.asset_id
         WHERE m.executed_at IS NULL
         """).fetchone()
     return {
@@ -156,13 +139,10 @@ def totals(conn: sqlite3.Connection) -> dict[str, int]:
 
 def get_asset(conn: sqlite3.Connection, asset_id: str) -> dict[str, Any] | None:
     """One asset with everything the detail panel shows, or None if unknown."""
-    row = conn.execute(f"{_DETAIL_ROW} WHERE a.id = ?", (asset_id,)).fetchone()
+    row = conn.execute(f"SELECT a.*, f.relative_path, m.mark {_JOINS} WHERE a.id = ?", (asset_id,)).fetchone()
     if row is None:
         return None
-    asset = dict(row)
-    for column in ("exif", "people", "keywords"):
-        asset[column] = json.loads(asset[column]) if asset[column] else None
-    return asset
+    return {**dict(row), "raw": json.loads(row["raw"])}
 
 
 def original_path(conn: sqlite3.Connection, asset_id: str) -> str | None:
@@ -195,10 +175,8 @@ def set_mark(conn: sqlite3.Connection, asset_id: str, mark: Mark | None) -> bool
 def pending_marks(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Every mark still waiting to be carried out, oldest decision first."""
     rows = conn.execute("""
-        SELECT m.asset_id, m.mark, m.marked_at, a.filename, a.in_icloud, r.size_bytes AS original_bytes
-        FROM marks m
-        JOIN assets a ON a.id = m.asset_id
-        LEFT JOIN asset_resources r ON r.asset_id = m.asset_id AND r.kind = 'original'
+        SELECT m.asset_id, m.mark, a.filename, a.in_icloud
+        FROM marks m JOIN assets a ON a.id = m.asset_id
         WHERE m.executed_at IS NULL
         ORDER BY m.marked_at, m.asset_id
         """)
@@ -231,8 +209,6 @@ def _where(filters: Filters) -> tuple[str, list[Any]]:
         add("a.source_album != ?", TRASH_ALBUM)
     if filters.item_type:
         add("a.item_type = ?", filters.item_type)
-    if filters.camera_model:
-        add("a.camera_model = ?", filters.camera_model)
     if filters.year is not None:
         add("substr(a.asset_date, 1, 4) = ?", str(filters.year))
     if filters.mark == ANY_MARK:
@@ -240,8 +216,6 @@ def _where(filters: Filters) -> tuple[str, list[Any]]:
     elif filters.mark is not None:
         add("m.mark = ?", filters.mark)
     if filters.min_bytes is not None:
-        add("r.size_bytes >= ?", filters.min_bytes)
-    if filters.min_duration is not None:
-        add("a.duration_seconds >= ?", filters.min_duration)
+        add("a.original_bytes >= ?", filters.min_bytes)
 
     return "WHERE " + " AND ".join(clauses), params

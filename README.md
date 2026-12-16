@@ -39,12 +39,12 @@ uv run mycloud photos download    # pull iCloud's metadata, then download what t
 uv run mycloud photos verify      # hash every file against the library; writes library.db.dump when clean
 ```
 
-Mark assets in the gallery at `/photos` and press **Prune** there to carry the marks out.
+Mark assets in the gallery at `/photos` (**iCloud** frees iCloud and keeps the drive's copy, **Everywhere**
+deletes both) and press **Delete** there to carry the marks out.
 
-- The drive only grows. Nothing deletes except a prune, and only what you marked.
-- A prune deletes from iCloud only if the drive holds an intact copy, and from the drive only if iCloud
-  still holds the asset outside Recently Deleted. An iCloud delete sits in Recently Deleted for 30 days; a
-  drive delete is permanent.
+- Nothing deletes except a prune, and only what you marked.
+- An **iCloud** mark deletes only if the drive holds an intact copy. An iCloud delete sits in Recently
+  Deleted for 30 days; a drive delete is permanent.
 - Run `verify` before freeing iCloud. Restore a lost library with `sqlite3 library.db < library.db.dump`.
 - Edits and Hidden are not backed up: the drive holds the camera original, and Hidden assets cannot be
   freed from iCloud alone.

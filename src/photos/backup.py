@@ -18,27 +18,17 @@ from src.photos.icloud_source import NOT_BACKED_UP_ALBUMS
 from src.photos.icloud_source import DownloadError
 from src.photos.icloud_source import download_resource
 from src.photos.icloud_source import fetch_asset
+from src.photos.icloud_source import iter_photos
 from src.photos.library import BackedUpFile
-from src.photos.pull_metadata import refresh
 
 MAX_CONSECUTIVE_FAILURES = 10
-
-_CANDIDATES = """
-SELECT a.id, a.filename, a.asset_date, o.size_bytes AS original_bytes,
-       v.asset_id IS NOT NULL AS has_live_video, v.size_bytes AS live_video_bytes
-FROM assets a
-LEFT JOIN asset_resources o ON o.asset_id = a.id AND o.kind = 'original'
-LEFT JOIN asset_resources v ON v.asset_id = a.id AND v.kind = 'original_video'
-WHERE a.in_icloud = 1 AND a.source_album NOT IN (?, ?)
-"""
 
 
 @dataclass(frozen=True)
 class WantedFile:
-    """One file a download owes: the library's kind, pyicloud's resource name, where it lands."""
+    """One file a download owes: its kind (pyicloud's resource name) and where it lands."""
 
     kind: str
-    version: str
     destination: Path
     expected_bytes: int | None
 
@@ -52,11 +42,6 @@ class Download:
     asset_date: datetime
     files: tuple[WantedFile, ...]
 
-    @property
-    def expected_bytes(self) -> int:
-        """What iCloud reports for the files it gave a size for."""
-        return sum(item.expected_bytes for item in self.files if item.expected_bytes is not None)
-
 
 @dataclass(frozen=True)
 class Survey:
@@ -66,11 +51,10 @@ class Survey:
     backed_up: int
     stray: list[Path]
     in_icloud: int
-    files_on_drive: int
 
     @property
     def download_bytes(self) -> int:
-        return sum(download.expected_bytes for download in self.downloads)
+        return sum(item.expected_bytes or 0 for download in self.downloads for item in download.files)
 
 
 @dataclass
@@ -88,44 +72,45 @@ def backup_filename(filename: str, asset_date: datetime, asset_id: str) -> Path:
 
 
 def survey(conn: sqlite3.Connection, directory: Path, *, api: Any) -> Survey:
-    """Refresh the metadata, then work out which assets the drive lacks an intact copy of.
+    """Re-pull iCloud's metadata, then work out which assets the drive lacks an intact copy of.
 
-    An asset whose file vanished or changed size counts as missing, so a download repairs it.
+    A page that fails its retries raises PageFetchError before anything is written. An asset
+    listed in two albums keeps its Hidden or Recently Deleted record, so it is neither counted
+    twice nor backed up. A file that vanished or changed size counts as missing, so a download
+    repairs it.
     """
-    in_icloud = refresh(conn, api)
+    photos = sorted(iter_photos(api), key=lambda photo: photo.source_album in NOT_BACKED_UP_ALBUMS)
+    in_icloud = library.replace_assets(conn, list({photo.id: photo for photo in photos}.values()))
     files = scan(directory)
     held = library.backed_up(conn)
 
     downloads: list[Download] = []
     intact = 0
-    for row in conn.execute(_CANDIDATES, NOT_BACKED_UP_ALBUMS):
-        asset = held.get(row["id"])
-        if asset and all(
-            files.get(directory / item.relative_path) == item.size_bytes for item in asset.files
-        ):
+    candidates = conn.execute(
+        "SELECT id, filename, asset_date, original_bytes, live_video_bytes FROM assets"
+        " WHERE in_icloud = 1 AND source_album NOT IN (?, ?)",
+        NOT_BACKED_UP_ALBUMS,
+    )
+    for row in candidates:
+        owned = held.get(row["id"])
+        if owned and all(files.get(directory / item.relative_path) == item.size_bytes for item in owned):
             intact += 1
         else:
             downloads.append(_download(row, directory))
 
-    claimed = {path for asset in held.values() for path in asset.paths(directory)}
+    claimed = {directory / item.relative_path for owned in held.values() for item in owned}
     return Survey(
-        downloads=downloads,
-        backed_up=intact,
-        stray=sorted(set(files) - claimed),
-        in_icloud=in_icloud,
-        files_on_drive=len(files),
+        downloads=downloads, backed_up=intact, stray=sorted(set(files) - claimed), in_icloud=in_icloud
     )
 
 
 def _download(row: sqlite3.Row, directory: Path) -> Download:
     asset_date = datetime.fromisoformat(row["asset_date"])
     original = directory / backup_filename(row["filename"], asset_date, row["id"])
-    files = [WantedFile(library.ORIGINAL, "original", original, row["original_bytes"])]
-    if row["has_live_video"]:
+    files = [WantedFile(library.ORIGINAL, original, row["original_bytes"])]
+    if row["live_video_bytes"] is not None:
         files.append(
-            WantedFile(
-                library.LIVE_VIDEO, "original_video", original.with_suffix(".MOV"), row["live_video_bytes"]
-            )
+            WantedFile(library.ORIGINAL_VIDEO, original.with_suffix(".MOV"), row["live_video_bytes"])
         )
     return Download(row["id"], row["filename"], asset_date, tuple(files))
 
@@ -167,7 +152,7 @@ def _fetch(api: Any, download: Download, directory: Path) -> tuple[BackedUpFile,
     for wanted in download.files:
         expected = wanted.expected_bytes
         if expected is None:
-            raise DownloadError(f"iCloud reports no size for its {wanted.version}")
+            raise DownloadError(f"iCloud reports no size for its {wanted.kind}")
         destination = wanted.destination
         if destination.exists():
             found = destination.stat().st_size
@@ -178,7 +163,7 @@ def _fetch(api: Any, download: Download, directory: Path) -> tuple[BackedUpFile,
         else:
             asset = asset or fetch_asset(api, download.asset_id)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            written = download_resource(api, asset, destination, version=wanted.version)
+            written = download_resource(api, asset, destination, version=wanted.kind)
             if written != expected:
                 destination.unlink()
                 raise DownloadError(f"got {written} bytes of {destination.name}, expected {expected}")

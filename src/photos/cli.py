@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 
 import typer
@@ -21,11 +20,6 @@ app = typer.Typer(help="Back up the iCloud photo library to an external drive.",
 console = Console()
 
 _UNIT_STEP = 1000.0
-
-
-@app.callback()
-def _show_progress() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
 
 
 def format_bytes(num_bytes: float) -> str:
@@ -52,7 +46,7 @@ def _drive() -> Path:
 def download_command() -> None:
     """Pull iCloud's metadata, then download what the drive is missing. Exits non-zero on any failure."""
     directory = _drive()
-    with library.library(directory) as conn:
+    with library.writing(directory) as conn:
         api = authenticate()
         try:
             found = survey(conn, directory, api=api)
@@ -88,14 +82,14 @@ def download_command() -> None:
 def verify_command() -> None:
     """Hash every file the library records against the drive; refresh the dump only when all pass."""
     directory = _drive()
-    with library.library(directory) as conn:
+    with library.writing(directory) as conn:
         backed_up = library.backed_up(conn)
         if not backed_up:
             typer.echo(f"No files recorded in {directory / library.LIBRARY_NAME}.", err=True)
             raise typer.Exit(1)
 
         items = sorted(
-            (item for asset in backed_up.values() for item in asset.files), key=lambda i: i.relative_path
+            (item for files in backed_up.values() for item in files), key=lambda i: i.relative_path
         )
         problems = [problem for item in items if (problem := damage(directory, item))]
 

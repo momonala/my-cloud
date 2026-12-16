@@ -37,8 +37,6 @@ export function isFiniteCoordinate(value) {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-// Decimal units, matching how Apple counts iCloud storage, so the numbers line
-// up with what Settings shows.
 export function formatBytes(bytes) {
   if (!bytes) return "—";
   let size = bytes;
@@ -49,11 +47,6 @@ export function formatBytes(bytes) {
   return `${size.toFixed(1)} TB`;
 }
 
-// Date only, and always with the year: unlike a device fix, a photo library
-// spans enough years that eliding the current one would be ambiguous.
 export function formatDate(isoString) {
-  const date = new Date(isoString);
-  return Number.isNaN(date.getTime())
-    ? "unknown date"
-    : date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+  return new Date(isoString).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 }

@@ -6,6 +6,7 @@ nothing in it should know about Find My beyond its entry in src/web/nav.py.
 
 import re
 
+import src.core.db as core_db
 import src.web.app as app_module
 import src.web.tiles as tiles
 from src.web.app import create_app
@@ -17,9 +18,9 @@ def _current_nav_link(body: str) -> str | None:
     return match.group(1) if match else None
 
 
-def test_with_the_photo_drive_the_nav_links_both_pages(tmp_path):
+def test_with_the_photo_drive_the_nav_links_the_photos_page(tmp_path, monkeypatch):
+    monkeypatch.setattr(core_db, "DB_PATH", tmp_path / "findmy.db")
     body = create_app(start_poller=False, photos_dir=tmp_path).test_client().get("/findmy").data.decode()
-    assert 'href="/findmy"' in body
     assert 'href="/photos"' in body
 
 

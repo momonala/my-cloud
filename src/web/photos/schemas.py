@@ -27,11 +27,9 @@ def parse_filters() -> Filters:
     return Filters(
         album=request.args.get("album") or None,
         item_type=request.args.get("type") or None,
-        camera_model=request.args.get("camera") or None,
-        year=_number("year", int),
+        year=_number("year"),
         mark=mark,
-        min_bytes=_number("min_bytes", int),
-        min_duration=_number("min_duration", float),
+        min_bytes=_number("min_bytes"),
         sort=sort,
     )
 
@@ -44,11 +42,11 @@ def parse_mark_payload() -> Mark | None:
     return None if body["mark"] is None else Mark(body["mark"])
 
 
-def _number[T: (int, float)](name: str, kind: type[T]) -> T | None:
+def _number(name: str) -> int | None:
     raw = request.args.get(name)
     if not raw:
         return None
     try:
-        return kind(raw)
+        return int(raw)
     except ValueError:
-        abort(400, description=f"{name} must be a {'whole ' if kind is int else ''}number, not {raw!r}.")
+        abort(400, description=f"{name} must be a whole number, not {raw!r}.")

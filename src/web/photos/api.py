@@ -15,6 +15,7 @@ from flask.typing import ResponseReturnValue
 
 from src.photos import library
 from src.photos import queries
+from src.photos.drive import on_drive
 from src.web.photos.jobs import pruning
 from src.web.photos.schemas import parse_filters
 from src.web.photos.schemas import parse_mark_payload
@@ -50,8 +51,6 @@ def list_assets() -> ResponseReturnValue:
     offset = max(request.args.get("offset", default=0, type=int), 0)
     with library.reading(_drive()) as conn:
         page = queries.search(conn, filters, offset=offset)
-    for row in page.rows:
-        row["playable"] = _playable(row)
     return jsonify(
         {
             "assets": page.rows,
@@ -67,13 +66,6 @@ def get_facets() -> ResponseReturnValue:
     """The filter values this library actually holds, plus its headline totals."""
     with library.reading(_drive()) as conn:
         return jsonify({"facets": queries.facets(conn), "totals": queries.totals(conn)})
-
-
-@bp.get("/marks")
-def list_marks() -> ResponseReturnValue:
-    """Every decision still waiting on a prune, oldest first, unpaged."""
-    with library.reading(_drive()) as conn:
-        return jsonify({"marks": queries.pending_marks(conn)})
 
 
 @bp.get("/assets/<asset_id>")
@@ -92,10 +84,11 @@ def put_mark(asset_id: str) -> ResponseReturnValue:
     mark = parse_mark_payload()
     if pruning.is_running():
         abort(409, description="A prune is running; change marks once it finishes.")
-    with library.library(_drive()) as conn:
+    with library.writing(_drive()) as conn:
         if not queries.set_mark(conn, asset_id, mark):
             abort(404, description=f"No asset {asset_id}.")
-    return jsonify({"id": asset_id, "mark": mark})
+        totals = queries.totals(conn)
+    return jsonify({"id": asset_id, "mark": mark, "totals": totals})
 
 
 @bp.get("/prune")
@@ -160,9 +153,7 @@ def _playable(asset: dict[str, object]) -> bool:
 
 
 def _safe_original(relative_path: str) -> Path:
-    """Resolve a library path against the drive, refusing anything outside it."""
-    directory = _drive()
-    resolved = (directory / relative_path).resolve()
-    if not resolved.is_relative_to(directory.resolve()):
+    try:
+        return on_drive(_drive(), relative_path)
+    except ValueError:
         abort(404, description="That path is not on the backup drive.")
-    return resolved

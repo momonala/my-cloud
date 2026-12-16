@@ -9,6 +9,8 @@ import io
 import threading
 from collections.abc import Callable
 from collections.abc import Iterator
+from datetime import UTC
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -17,10 +19,10 @@ import pytest
 from flask.testing import FlaskClient
 from PIL import Image
 
+import src.core.db as core_db
 from src.core.errors import InteractiveAuthRequiredError
 from src.photos import library
-from src.photos import prune as photos_prune
-from src.photos.models import PhotoMetadata
+from src.photos import queries
 from src.web.app import create_app
 from src.web.photos import api as photos_api
 from src.web.photos import jobs as photos_jobs
@@ -30,31 +32,26 @@ from tests.icloud_factories import make_photo
 from tests.icloud_factories import record_backup
 
 
-def _library_assets(drive: Path) -> list[PhotoMetadata]:
-    """What iCloud holds in the fixture: a backed-up still, a movie, and a gap."""
-    return [
-        make_photo("still", "IMG_1.HEIC", size=(drive / "2024" / "IMG_1~still.HEIC").stat().st_size),
-        make_photo("clip", "IMG_2.MOV", item_type="movie"),
-        make_photo("unbacked", "IMG_3.HEIC"),
-    ]
-
-
-def _alongside(drive: Path, photo: PhotoMetadata) -> None:
-    """Add one asset the way a full pull does, so the fixture's three stay in iCloud."""
-    with library.library(drive) as conn:
-        library.replace_assets(conn, [*_library_assets(drive), photo])
-
-
 @pytest.fixture
 def drive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A backup drive holding one real JPEG, one movie not yet backed up, and one unbacked asset."""
+    """A backup drive holding one real JPEG, plus a movie, an unbacked 2023 asset, a GIF Apple files
+    as a movie, and one asset in Recently Deleted."""
     directory = tmp_path / "drive"
     (directory / "2024").mkdir(parents=True)
     original = directory / "2024" / "IMG_1~still.HEIC"
     Image.new("RGB", (1200, 900), "teal").save(original, "JPEG")
 
-    with library.library(directory) as conn:
-        library.replace_assets(conn, _library_assets(directory))
+    with library.writing(directory) as conn:
+        library.replace_assets(
+            conn,
+            [
+                make_photo("still", "IMG_1.HEIC", size=original.stat().st_size),
+                make_photo("clip", "IMG_2.MOV", item_type="movie"),
+                make_photo("unbacked", "IMG_3.HEIC", captured_at=datetime(2023, 1, 1, tzinfo=UTC)),
+                make_photo("looping", "IMG_8.GIF", item_type="movie"),
+                make_photo("binned", "IMG_9.HEIC", album="Recently Deleted"),
+            ],
+        )
         record_backup(conn, directory, "still", original)
 
     monkeypatch.setattr(thumbnails, "CACHE_DIR", tmp_path / "thumbs")
@@ -62,7 +59,8 @@ def drive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def client(drive: Path) -> Iterator[FlaskClient]:
+def client(drive: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FlaskClient]:
+    monkeypatch.setattr(core_db, "DB_PATH", tmp_path / "findmy.db")
     with create_app(start_poller=False, photos_dir=drive).test_client() as test_client:
         yield test_client
 
@@ -70,29 +68,29 @@ def client(drive: Path) -> Iterator[FlaskClient]:
 def _back_up_the_clip(drive: Path, contents: bytes = b"a movie") -> Path:
     movie = drive / "2024" / "IMG_2~clip.MOV"
     movie.write_bytes(contents)
-    with library.library(drive) as conn:
+    with library.writing(drive) as conn:
         record_backup(conn, drive, "clip", movie)
     return movie
 
 
-def _pending_marks(client: FlaskClient) -> list[tuple[str, str]]:
-    return [(row["asset_id"], row["mark"]) for row in client.get("/api/photos/marks").get_json()["marks"]]
+def _pending_marks(drive: Path) -> list[tuple[str, str]]:
+    with library.reading(drive) as conn:
+        return [(row["asset_id"], row["mark"]) for row in queries.pending_marks(conn)]
 
 
 # ------------------------------------------------------------------- Reads ----
 
 
-def test_the_gallery_lists_every_asset_with_what_a_card_needs(client: FlaskClient) -> None:
-    body = client.get("/api/photos/assets").get_json()
-
-    assert body["total"] == 3
-    assert {asset["filename"] for asset in body["assets"]} == {"IMG_1.HEIC", "IMG_2.MOV", "IMG_3.HEIC"}
-    assert body["next_offset"] is None
-
-
 @pytest.mark.parametrize(
     ("query", "total"),
-    [("type=movie", 1), ("min_bytes=1001", 1), ("year=2024", 3), ("mark=any", 0)],
+    [
+        ("", 4),
+        ("type=movie", 2),
+        ("min_bytes=1001", 1),
+        ("year=2023", 1),
+        ("mark=any", 0),
+        ("album=Recently+Deleted", 1),
+    ],
 )
 def test_filters_reach_the_query_layer_from_the_query_string(
     client: FlaskClient, query: str, total: int
@@ -100,23 +98,14 @@ def test_filters_reach_the_query_layer_from_the_query_string(
     assert client.get(f"/api/photos/assets?{query}").get_json()["total"] == total
 
 
-def test_the_gallery_leaves_apples_trash_out_until_it_is_asked_for(client: FlaskClient, drive: Path) -> None:
-    _alongside(drive, make_photo("binned", "IMG_9.HEIC", album="Recently Deleted"))
-
-    assert client.get("/api/photos/assets").get_json()["total"] == 3
-    assert client.get("/api/photos/assets?album=Recently+Deleted").get_json()["total"] == 1
-
-
-def test_a_card_says_whether_it_is_a_movie_a_browser_can_play(client: FlaskClient, drive: Path) -> None:
+def test_the_detail_says_whether_it_is_a_movie_a_browser_can_play(client: FlaskClient) -> None:
     """Apple files animated GIFs as movies, and those are stills to a browser."""
-    _alongside(drive, make_photo("looping", "IMG_8.GIF", item_type="movie"))
-
     playable = {
-        asset["id"]: asset["playable"] for asset in client.get("/api/photos/assets").get_json()["assets"]
+        asset_id: client.get(f"/api/photos/assets/{asset_id}").get_json()["playable"]
+        for asset_id in ("still", "clip", "looping")
     }
 
-    assert playable == {"still": False, "clip": True, "unbacked": False, "looping": False}
-    assert client.get("/api/photos/assets/clip").get_json()["playable"] is True
+    assert playable == {"still": False, "clip": True, "looping": False}
 
 
 def test_an_original_is_served_as_a_jpeg_the_browser_can_show(client: FlaskClient) -> None:
@@ -125,21 +114,6 @@ def test_an_original_is_served_as_a_jpeg_the_browser_can_show(client: FlaskClien
     assert response.status_code == 200
     assert response.mimetype == "image/jpeg"
     assert max(Image.open(io.BytesIO(response.data)).size) == thumbnails.SIZES["grid"]
-
-
-def test_a_movie_gets_a_frame_rather_than_a_placeholder(
-    client: FlaskClient, drive: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _back_up_the_clip(drive, b"not really a movie, ffmpeg is faked")
-    frame = drive / "frame.jpg"
-    Image.new("RGB", (1920, 1080), "purple").save(frame, "JPEG")
-    monkeypatch.setattr(thumbnails, "_poster_frame", lambda _video: frame)
-
-    response = client.get("/api/photos/assets/clip/image?size=grid")
-
-    assert response.status_code == 200
-    with Image.open(io.BytesIO(response.data)) as built:
-        assert max(built.size) == thumbnails.SIZES["grid"]
 
 
 def test_a_movie_serves_a_byte_range_so_a_player_can_seek(client: FlaskClient, drive: Path) -> None:
@@ -159,7 +133,6 @@ def test_a_movie_serves_a_byte_range_so_a_player_can_seek(client: FlaskClient, d
         ("/api/photos/assets?sort=; DROP TABLE assets", 400),
         ("/api/photos/assets?mark=burn", 400),
         ("/api/photos/assets?year=abc", 400),
-        ("/api/photos/assets?min_duration=long", 400),
         ("/api/photos/assets/never-existed", 404),
         ("/api/photos/assets/unbacked/image", 404),
         ("/api/photos/assets/still/image?size=enormous", 400),
@@ -170,7 +143,6 @@ def test_a_movie_serves_a_byte_range_so_a_player_can_seek(client: FlaskClient, d
         "unknown_sort",
         "unknown_mark_filter",
         "year_not_a_number",
-        "duration_not_a_number",
         "unknown_asset",
         "image_not_on_drive",
         "unknown_size",
@@ -184,6 +156,14 @@ def test_a_read_that_cannot_be_answered_is_refused(client: FlaskClient, url: str
 
 def test_a_record_whose_file_has_vanished_reads_as_missing(client: FlaskClient, drive: Path) -> None:
     (drive / "2024" / "IMG_1~still.HEIC").unlink()
+
+    assert client.get("/api/photos/assets/still/image").status_code == 404
+
+
+def test_a_file_recorded_outside_the_drive_is_never_served(client: FlaskClient, drive: Path) -> None:
+    with library.writing(drive) as conn:
+        conn.execute("UPDATE files SET relative_path = '../../etc/hosts' WHERE asset_id = 'still'")
+        conn.commit()
 
     assert client.get("/api/photos/assets/still/image").status_code == 404
 
@@ -219,19 +199,16 @@ def test_the_page_renders_its_gallery(client: FlaskClient) -> None:
 # ------------------------------------------------------------------- Marks ----
 
 
-def test_the_queue_lists_what_is_waiting_on_a_prune(client: FlaskClient) -> None:
-    client.put("/api/photos/assets/clip/mark", json={"mark": "everywhere"})
-    client.put("/api/photos/assets/still/mark", json={"mark": "icloud"})
+def test_a_mark_is_recorded_cleared_and_answered_with_fresh_totals(client: FlaskClient, drive: Path) -> None:
+    marked = client.put("/api/photos/assets/still/mark", json={"mark": "icloud"}).get_json()
 
-    marks = client.get("/api/photos/marks").get_json()["marks"]
-    assert [(row["asset_id"], row["mark"], row["filename"]) for row in marks] == [
-        ("clip", "everywhere", "IMG_2.MOV"),
-        ("still", "icloud", "IMG_1.HEIC"),
-    ]
+    assert (marked["mark"], marked["totals"]["marked"]) == ("icloud", 1)
+    assert _pending_marks(drive) == [("still", "icloud")]
 
-    client.put("/api/photos/assets/clip/mark", json={"mark": None})
+    cleared = client.put("/api/photos/assets/still/mark", json={"mark": None}).get_json()
 
-    assert _pending_marks(client) == [("still", "icloud")]
+    assert cleared["totals"]["marked"] == 0
+    assert _pending_marks(drive) == []
 
 
 @pytest.mark.parametrize(
@@ -245,10 +222,10 @@ def test_the_queue_lists_what_is_waiting_on_a_prune(client: FlaskClient) -> None
     ids=["unknown_mark", "no_mark_key", "not_an_object", "unknown_asset"],
 )
 def test_a_mark_that_cannot_be_recorded_is_refused(
-    client: FlaskClient, asset: str, body: object, status: int
+    client: FlaskClient, drive: Path, asset: str, body: object, status: int
 ) -> None:
     assert client.put(f"/api/photos/assets/{asset}/mark", json=body).status_code == status
-    assert _pending_marks(client) == []
+    assert _pending_marks(drive) == []
 
 
 # ------------------------------------------------------------------- Prune ----
@@ -291,7 +268,7 @@ def test_a_prune_deletes_what_is_marked_and_says_what_it_took(
     }
     assert icloud.deleted == ["still"]
     assert not (drive / "2024" / "IMG_1~still.HEIC").exists()
-    assert _pending_marks(client) == []
+    assert _pending_marks(drive) == []
 
 
 def test_a_prune_drops_the_thumbnails_of_what_it_removed_from_the_drive(
@@ -301,28 +278,12 @@ def test_a_prune_drops_the_thumbnails_of_what_it_removed_from_the_drive(
     FakeICloud().install(monkeypatch)
     client.get("/api/photos/assets/still/image?size=grid")
     assert list((tmp_path / "thumbs").rglob("*.jpg"))
-    client.put("/api/photos/assets/still/mark", json={"mark": "drive"})
+    client.put("/api/photos/assets/still/mark", json={"mark": "everywhere"})
 
     client.post("/api/photos/prune")
 
     assert job.state()["status"] == "done"
     assert list((tmp_path / "thumbs").rglob("*.jpg")) == []
-
-
-def test_a_prune_will_not_free_icloud_for_an_asset_the_drive_never_held(
-    client: FlaskClient, job: photos_jobs.PruneJob, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    icloud = FakeICloud().install(monkeypatch)
-    client.put("/api/photos/assets/unbacked/mark", json={"mark": "icloud"})
-
-    client.post("/api/photos/prune")
-
-    assert job.state()["message"] == (
-        "Nothing was deleted. 1 asset left marked "
-        "(IMG_3.HEIC: not backed up: the drive holds no copy to fall back on)."
-    )
-    assert icloud.deleted == []
-    assert _pending_marks(client) == [("unbacked", "icloud")]
 
 
 def test_a_prune_that_needs_a_fresh_sign_in_says_how_to_get_one(
@@ -361,6 +322,7 @@ def test_a_cross_site_post_cannot_start_a_prune(
 )
 def test_a_running_prune_refuses_another_prune_and_any_mark_change(
     client: FlaskClient,
+    drive: Path,
     job: photos_jobs.PruneJob,
     monkeypatch: pytest.MonkeyPatch,
     method: str,
@@ -370,24 +332,23 @@ def test_a_running_prune_refuses_another_prune_and_any_mark_change(
     """The prune decides from the marks as it read them; changing them mid-run would act on stale ones."""
     FakeICloud().install(monkeypatch)
     client.put("/api/photos/assets/unbacked/mark", json={"mark": "icloud"})
-    planning = threading.Event()
+    signing_in = threading.Event()
     release = threading.Event()
     workers: list[threading.Thread] = []
-    real_build_plan = photos_prune.build_plan
 
-    def held_build_plan(*args: object, **kwargs: object) -> photos_prune.PrunePlan:
-        planning.set()
+    def held_sign_in() -> str:
+        signing_in.set()
         release.wait(timeout=5)
-        return real_build_plan(*args, **kwargs)
+        return "session"
 
     def tracked_thread(**kwargs: Any) -> threading.Thread:
         workers.append(threading.Thread(**kwargs))
         return workers[-1]
 
-    monkeypatch.setattr(photos_prune, "build_plan", held_build_plan)
+    monkeypatch.setattr(photos_jobs, "authenticate", held_sign_in)
     monkeypatch.setattr(photos_jobs, "threading", SimpleNamespace(Thread=tracked_thread, Lock=threading.Lock))
     client.post("/api/photos/prune")
-    assert planning.wait(timeout=5)
+    assert signing_in.wait(timeout=5)
 
     refused = getattr(client, method)(url, json=body)
     release.set()
@@ -395,4 +356,4 @@ def test_a_running_prune_refuses_another_prune_and_any_mark_change(
 
     assert refused.status_code == 409
     assert job.state()["status"] == "done"
-    assert _pending_marks(client) == [("unbacked", "icloud")]
+    assert _pending_marks(drive) == [("unbacked", "icloud")]

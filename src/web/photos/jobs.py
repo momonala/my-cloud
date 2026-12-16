@@ -44,17 +44,16 @@ class PruneJob:
         with self._lock:
             if self._state["status"] == JobStatus.RUNNING:
                 return False
-            self._state = {"status": JobStatus.RUNNING, "phase": "Checking what is marked", "message": ""}
+            self._state = {"status": JobStatus.RUNNING, "phase": "Signing in to iCloud", "message": ""}
         threading.Thread(target=self._run, args=(directory,), name="photos-prune", daemon=True).start()
         return True
 
     def _run(self, directory: Path) -> None:
         try:
             api = authenticate()
-            with library.library(directory) as conn:
-                plan = prune.build_plan(conn, directory)
-                self._set(phase=f"Deleting {_plural(len(plan.ready), 'asset')}")
-                outcome = prune.apply_plan(plan, directory, conn, api=api)
+            self._set(phase="Deleting what is marked")
+            with library.writing(directory) as conn:
+                outcome = prune.prune(conn, directory, api=api)
             for relative_path in outcome.removed_files:
                 thumbnails.forget((directory / relative_path).resolve())
         except FindMyError as error:
@@ -63,26 +62,24 @@ class PruneJob:
             logger.exception("The prune failed.")
             self._set(status=JobStatus.ERROR, phase="", message=f"{type(error).__name__}: {error}")
         else:
-            self._set(status=JobStatus.DONE, phase="", message=_outcome_message(outcome, plan))
+            self._set(status=JobStatus.DONE, phase="", message=_outcome_message(outcome))
 
     def _set(self, **changes: Any) -> None:
         with self._lock:
             self._state |= changes
 
 
-def _outcome_message(outcome: prune.PruneOutcome, plan: prune.PrunePlan) -> str:
+def _outcome_message(outcome: prune.PruneOutcome) -> str:
     parts = []
     if outcome.freed_icloud:
         parts.append(f"Deleted {_plural(outcome.freed_icloud, 'asset')} from iCloud.")
     if outcome.freed_drive:
         parts.append(f"Removed {_plural(outcome.freed_drive, 'asset')} from the drive.")
     if not parts:
-        parts.append("Nothing was deleted." if plan.blocked or outcome.failures else "Nothing is marked.")
-    if plan.blocked:
-        first = plan.blocked[0]
-        parts.append(
-            f"{_plural(len(plan.blocked), 'asset')} left marked ({first.target.filename}: {first.reason})."
-        )
+        parts.append("Nothing was deleted." if outcome.blocked or outcome.failures else "Nothing is marked.")
+    if outcome.blocked:
+        filename, reason = outcome.blocked[0]
+        parts.append(f"{_plural(len(outcome.blocked), 'asset')} left marked ({filename}: {reason}).")
     if outcome.failures:
         parts.append(f"Failed on {_plural(len(outcome.failures), 'asset')}, still marked.")
     return " ".join(parts)

@@ -73,7 +73,7 @@ def conn(tmp_path):
 @pytest.fixture
 def library_conn(tmp_path):
     """A photo library in the same temp directory a backup or prune writes into."""
-    with photo_library.library(tmp_path) as connection:
+    with photo_library.writing(tmp_path) as connection:
         yield connection
 
 

@@ -1,7 +1,6 @@
 """The pyicloud adapter: downloads, lookups by id, and signing in, against fakes of pyicloud's objects."""
 
 from dataclasses import dataclass
-from dataclasses import field
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +16,6 @@ from src.photos.icloud_source import AssetNotFound
 from src.photos.icloud_source import DownloadError
 from src.photos.icloud_source import download_resource
 from src.photos.icloud_source import fetch_asset
-from src.photos.icloud_source import is_in_trash
 
 SIGNED_URL = "https://cvws.icloud-content.com/B/secret-signature/IMG_1.HEIC"
 
@@ -92,11 +90,6 @@ def test_a_failed_download_leaves_nothing_behind_and_keeps_the_signed_url_out_of
     assert list(tmp_path.iterdir()) == []
 
 
-def test_an_asset_with_no_such_resource_raises_before_any_request(tmp_path: Path) -> None:
-    with pytest.raises(DownloadError, match="no original_video resource"):
-        download_resource(object(), DownloadAsset(None), tmp_path / "IMG_1.MOV", version="original_video")
-
-
 class Record(dict):
     """A raw CloudKit record: pyicloud's field reader takes a dict, the lookup reads `recordType`."""
 
@@ -110,7 +103,6 @@ class LookupApi:
     """Answers record lookups by name, the way CloudKit's private zone does."""
 
     records: dict[str, list[Record]]
-    looked_up: list[str] = field(default_factory=list)
 
     @property
     def photos(self) -> "LookupApi":
@@ -127,23 +119,16 @@ class LookupApi:
 
     def lookup(self, record_names: list[str], zone_id: Any) -> Any:
         [name] = record_names
-        self.looked_up.append(name)
         return type("Response", (), {"records": self.records.get(name, [])})
 
 
-@pytest.mark.parametrize("trashed", [False, True])
-def test_an_asset_is_looked_up_by_id_through_its_master_record(trashed: bool) -> None:
+def test_an_asset_is_looked_up_by_id_through_its_master_record() -> None:
+    master = Record("CPLMaster")
     api = LookupApi(
-        {
-            "asset-1": [Record("CPLAsset", masterRef={"recordName": "master-1"}, isDeleted=int(trashed))],
-            "master-1": [Record("CPLMaster")],
-        }
+        {"asset-1": [Record("CPLAsset", masterRef={"recordName": "master-1"})], "master-1": [master]}
     )
 
-    asset = fetch_asset(api, "asset-1")
-
-    assert api.looked_up == ["asset-1", "master-1"]
-    assert is_in_trash(asset) is trashed
+    assert fetch_asset(api, "asset-1")._master_record is master
 
 
 @pytest.mark.parametrize(
@@ -152,7 +137,6 @@ def test_an_asset_is_looked_up_by_id_through_its_master_record(trashed: bool) ->
     ids=["no_asset_record", "no_master_reference"],
 )
 def test_an_id_icloud_cannot_resolve_is_not_found(records: dict[str, list[Record]]) -> None:
-    """A `drive` mark relies on this to refuse deleting what may be the last copy."""
     with pytest.raises(AssetNotFound):
         fetch_asset(LookupApi(records), "asset-1")
 

@@ -97,6 +97,33 @@ def test_a_survey_plans_every_eligible_asset_without_an_intact_copy(
     assert (found.backed_up, found.in_icloud, found.download_bytes) == (1, 6, 24)
 
 
+def test_an_asset_listed_in_two_albums_is_stored_once_under_the_hidden_one_and_not_backed_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, library_conn: sqlite3.Connection
+) -> None:
+    """Otherwise every storage report double-counts it, and a hidden asset gets backed up."""
+    serve_pages(
+        monkeypatch, [make_photo("id-1", "IMG_1.HEIC")], [make_photo("id-1", "IMG_1.HEIC", album="Hidden")]
+    )
+
+    found = survey(library_conn, tmp_path, api=object())
+
+    assert (found.in_icloud, found.downloads) == (1, [])
+    assert library_conn.execute("SELECT source_album FROM assets").fetchall()[0][0] == "Hidden"
+
+
+def test_a_pull_that_loses_a_page_raises_and_leaves_the_library_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, library_conn: sqlite3.Connection
+) -> None:
+    """Half a library written over a good one would be worse than a stale one."""
+    library.replace_assets(library_conn, [make_photo("id-1", "IMG_1.HEIC")])
+    serve_pages(monkeypatch, [make_photo("id-2", "IMG_2.HEIC")], PageFetchError("Library offset 100: reset"))
+
+    with pytest.raises(PageFetchError):
+        survey(library_conn, tmp_path, api=object())
+
+    assert [tuple(row) for row in library_conn.execute("SELECT id, in_icloud FROM assets")] == [("id-1", 1)]
+
+
 def test_only_a_file_no_record_claims_is_stray(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, library_conn: sqlite3.Connection
 ) -> None:
@@ -126,8 +153,8 @@ def test_a_live_photo_lands_whole_dated_by_its_capture_and_recorded_with_its_has
     assert icloud.lookups == ["new"]
     still, clip = tmp_path / "2023/NEW~new.HEIC", tmp_path / "2023/NEW~new.MOV"
     assert [still.stat().st_mtime, clip.stat().st_mtime] == [TAKEN_2023.timestamp()] * 2
-    [asset] = library.backed_up(library_conn).values()
-    assert [(item.relative_path, item.size_bytes, item.sha256) for item in asset.files] == [
+    [files] = library.backed_up(library_conn).values()
+    assert [(item.relative_path, item.size_bytes, item.sha256) for item in files] == [
         ("2023/NEW~new.HEIC", 7, hashlib.sha256(b"stillss").hexdigest()),
         ("2023/NEW~new.MOV", 3, hashlib.sha256(b"mov").hexdigest()),
     ]
@@ -227,12 +254,12 @@ def test_download_fetches_nothing_when_the_metadata_pull_fails(
 
 
 @pytest.mark.parametrize(
-    ("damaged", "body"),
-    [("still", None), ("still", b"short"), ("still", b"same length, new"), ("clip", None)],
-    ids=["original_deleted", "size_changed", "hash_changed", "clip_deleted"],
+    "body",
+    [None, b"short", b"same length, new"],
+    ids=["original_deleted", "size_changed", "hash_changed"],
 )
 def test_verify_fails_on_damage_and_keeps_the_dump_from_when_the_backup_was_whole(
-    tmp_path: Path, library_conn: sqlite3.Connection, run_cli, damaged: str, body: bytes | None
+    tmp_path: Path, library_conn: sqlite3.Connection, run_cli, body: bytes | None
 ) -> None:
     library.replace_assets(library_conn, [make_photo("id-1", "IMG_1.HEIC", 16, live_size=3)])
     still = write(tmp_path / "2024/IMG_1~id-1.HEIC", b"the still bytes!")
@@ -242,11 +269,10 @@ def test_verify_fails_on_damage_and_keeps_the_dump_from_when_the_backup_was_whol
     whole = (tmp_path / library.DUMP_NAME).read_text()
     assert "IMG_1~id-1.MOV" in whole
 
-    target = still if damaged == "still" else clip
     if body is None:
-        target.unlink()
+        still.unlink()
     else:
-        target.write_bytes(body)
+        still.write_bytes(body)
     result = run_cli("verify")
 
     assert result.exit_code == 1

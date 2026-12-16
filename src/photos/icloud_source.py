@@ -7,9 +7,10 @@ import logging
 import plistlib
 import time
 from collections.abc import Callable
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import asdict
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -23,15 +24,14 @@ from pyicloud.services.photos_cloudkit.mappers import record_field_value
 from pyicloud.services.photos_cloudkit.materialize import build_xmp_metadata
 from pyicloud.services.photos_cloudkit.models import CKZoneIDReq
 from pyicloud.services.photos_cloudkit.service import PhotoAsset
+from tqdm import tqdm
 
 from src.core.env import require_credentials
 from src.core.errors import InteractiveAuthRequiredError
 from src.core.errors import LoginFailedError
 from src.core.icloud_session import harden
 from src.core.paths import SESSION_DIR
-from src.photos.models import GpsFix
 from src.photos.models import PhotoMetadata
-from src.photos.models import StoredResource
 
 logger = logging.getLogger(__name__)
 
@@ -61,15 +61,6 @@ class AssetNotFound(Exception):
     """iCloud has no record under that asset id."""
 
 
-@dataclass(frozen=True)
-class PageTask:
-    """One page of one album."""
-
-    album: Any
-    album_name: str
-    offset: int
-
-
 def authenticate() -> PyiCloudService:
     """Open an iCloud session on the trusted cookie jar `mycloud devices` maintains. Never prompts."""
     username, password = require_credentials()
@@ -86,25 +77,17 @@ def authenticate() -> PyiCloudService:
     return api
 
 
-def build_page_tasks(api: PyiCloudService, albums: Iterable[str] = SOURCE_ALBUMS) -> list[PageTask]:
-    """Split the given albums into pages. A missing album raises KeyError rather than reading as empty."""
-    tasks: list[PageTask] = []
-    for album_name in albums:
+def iter_photos(api: PyiCloudService) -> Iterator[PhotoMetadata]:
+    """Every asset in the source albums, page by page. A page that fails its retries raises PageFetchError."""
+    for album_name in SOURCE_ALBUMS:
         album = api.photos.albums[album_name]
-        tasks.extend(
-            PageTask(album=album, album_name=album_name, offset=offset)
-            for offset in range(0, len(album), album.page_size)
-        )
-    return tasks
-
-
-def fetch_page(task: PageTask) -> list[PhotoMetadata]:
-    """Fetch and flatten one page, raising PageFetchError once its retries are spent."""
-    try:
-        page = _read_page(task.album, task.offset)
-    except Exception as error:
-        raise PageFetchError(f"{task.album_name} offset {task.offset}: {error}") from error
-    return [_to_metadata(photo, task.album_name) for photo in page]
+        offsets = range(0, len(album), album.page_size)
+        for offset in tqdm(offsets, unit="page", desc=album_name, disable=None):
+            try:
+                page = _retrying(partial(_read_page, album, offset))
+            except Exception as error:
+                raise PageFetchError(f"{album_name} offset {offset}: {error}") from error
+            yield from (_to_metadata(photo, album_name) for photo in page)
 
 
 def _retrying[T](request: Callable[[], T]) -> T:
@@ -125,7 +108,7 @@ def _retrying[T](request: Callable[[], T]) -> T:
 
 def _read_page(album: Any, offset: int) -> list[Any]:
     # Rank 0 is the newest asset, so ASCENDING reads forward from it; DESCENDING would read backwards.
-    return _retrying(lambda: list(album._get_photos_at(offset, DirectionEnum.ASCENDING, album.page_size)))
+    return list(album._get_photos_at(offset, DirectionEnum.ASCENDING, album.page_size))
 
 
 def fetch_asset(api: PyiCloudService, asset_id: str) -> Any:
@@ -139,11 +122,6 @@ def fetch_asset(api: PyiCloudService, asset_id: str) -> Any:
         raise AssetNotFound(f"the CPLAsset for {asset_id} names no master record")
     master_record = _lookup_one(photos, master_id, zone, record_type="CPLMaster")
     return PhotoAsset(album._library.service, master_record, asset_record)
-
-
-def is_in_trash(asset: Any) -> bool:
-    """Whether a live asset has been deleted and sits in Recently Deleted."""
-    return bool(record_field_value(asset._asset_record, "isDeleted"))
 
 
 def _reference_name(reference: Any) -> str | None:
@@ -172,21 +150,21 @@ def download_resource(api: PyiCloudService, asset: Any, destination: Path, *, ve
     if not url:
         raise DownloadError(f"{asset.filename}: no {version} resource to download")
 
-    partial = destination.with_suffix(destination.suffix + ".part")
+    in_progress = destination.with_suffix(destination.suffix + ".part")
     written = 0
     try:
         response = api.session.get(url, stream=True, timeout=_DOWNLOAD_TIMEOUT_SECONDS)
         with response:
             response.raise_for_status()
-            with partial.open("wb") as handle:
+            with in_progress.open("wb") as handle:
                 for chunk in response.iter_content(chunk_size=_DOWNLOAD_CHUNK_BYTES):
                     handle.write(chunk)
                     written += len(chunk)
     except Exception as error:
-        partial.unlink(missing_ok=True)
+        in_progress.unlink(missing_ok=True)
         raise DownloadError(f"{asset.filename}: {_without_url(error)}") from error
 
-    partial.replace(destination)
+    in_progress.replace(destination)
     return written
 
 
@@ -202,76 +180,36 @@ def _without_url(error: Exception) -> str:
 def _to_metadata(photo: Any, source_album: str) -> PhotoMetadata:
     """Build a `PhotoMetadata` from an already-fetched pair of CloudKit records, issuing no request."""
     master, asset = photo._master_record, photo._asset_record
-    resources = {
-        key: StoredResource(
-            size_bytes=resource.size,
-            content_type=resource.type,
-            width=resource.width,
-            height=resource.height,
-            checksum=resource.checksum,
-        )
-        for key, resource in photo.resources.items()
-    }
+    resources = photo.resources
     xmp = build_xmp_metadata(asset)
-
+    duration_ms = record_field_value(asset, "duration")
+    raw = {
+        "master_id": photo.master_id,
+        "is_live_photo": photo.is_live_photo,
+        "added_date": photo.added_date,
+        "original_creation_date": record_field_value(master, "originalCreationDate"),
+        "time_zone_name": decode_encrypted_text(asset, "timeZoneNameEnc"),
+        "is_favorite": bool(record_field_value(asset, "isFavorite")),
+        "is_hidden": bool(record_field_value(asset, "isHidden")),
+        "resources": {
+            key: {"size_bytes": r.size, "content_type": r.type, "width": r.width, "height": r.height}
+            for key, r in resources.items()
+        },
+        "xmp": asdict(xmp) if xmp else None,
+        "people": record_field_value(asset, "people"),
+        "imported_by": decode_encrypted_text(master, "importedByDisplayNameEnc"),
+        "exif": _decode_exif(master),
+    }
     return PhotoMetadata(
         id=photo.id,
-        master_id=photo.master_id,
         filename=photo.filename,
         source_album=source_album,
         item_type=photo.item_type,
-        is_live_photo=photo.is_live_photo,
-        asset_subtype_v2=record_field_value(asset, "assetSubtypeV2"),
-        hdr_type=record_field_value(asset, "assetHDRType"),
-        burst_flags=record_field_value(asset, "burstFlags"),
-        data_class_type=record_field_value(master, "dataClassType"),
-        resources=resources,
-        total_storage_bytes=sum(r.size_bytes for r in resources.values() if r.size_bytes),
         asset_date=photo.asset_date,
-        added_date=photo.added_date,
-        original_creation_date=record_field_value(master, "originalCreationDate"),
-        import_date=record_field_value(master, "importDate"),
-        master_modified=record_field_value(master, "recordModificationDate"),
-        asset_modified=record_field_value(asset, "recordModificationDate"),
-        time_zone_name=decode_encrypted_text(asset, "timeZoneNameEnc"),
-        time_zone_offset_seconds=record_field_value(asset, "timeZoneOffset"),
-        duration_seconds=_duration_seconds(asset),
-        video_frame_rate=record_field_value(master, "videoFrameRate"),
-        orientation=xmp.orientation if xmp else None,
-        original_orientation=record_field_value(master, "originalOrientation"),
-        is_favorite=bool(record_field_value(asset, "isFavorite")),
-        is_hidden=bool(record_field_value(asset, "isHidden")),
-        rating=xmp.rating if xmp else None,
-        title=xmp.title if xmp else None,
-        description=xmp.description if xmp else None,
-        keywords=xmp.keywords if xmp else None,
-        people=_json_safe(record_field_value(asset, "people") or []),
-        view_count=record_field_value(asset, "viewCount"),
-        play_count=record_field_value(asset, "playCount"),
-        share_count=record_field_value(asset, "shareCount"),
-        imported_by_bundle_id=decode_encrypted_text(master, "importedByBundleIdentifierEnc"),
-        imported_by_display_name=decode_encrypted_text(master, "importedByDisplayNameEnc"),
-        location=_gps_fix(xmp),
-        exif=_decode_exif(master),
-    )
-
-
-def _duration_seconds(asset: Any) -> float | None:
-    """Apple reports duration in milliseconds."""
-    raw = record_field_value(asset, "duration")
-    return raw / 1000 if raw is not None else None
-
-
-def _gps_fix(xmp: Any) -> GpsFix | None:
-    """Build a location from decoded XMP, if the asset recorded one."""
-    if xmp is None or xmp.gps_latitude is None or xmp.gps_longitude is None:
-        return None
-    return GpsFix(
-        latitude=xmp.gps_latitude,
-        longitude=xmp.gps_longitude,
-        altitude=xmp.gps_altitude,
-        speed=xmp.gps_speed,
-        timestamp=xmp.gps_timestamp,
+        duration_seconds=duration_ms / 1000 if duration_ms is not None else None,
+        original_bytes=resources["original"].size if "original" in resources else None,
+        live_video_bytes=resources["original_video"].size if "original_video" in resources else None,
+        raw=_json_safe(raw),
     )
 
 
@@ -290,11 +228,11 @@ def _decode_exif(master: Any) -> dict[str, Any] | None:
             "%s: mediaMetaDataEnc is not a plist dict; storing no EXIF.", getattr(master, "recordName", "?")
         )
         return None
-    return _json_safe(parsed)
+    return parsed
 
 
 def _json_safe(value: Any) -> Any:
-    """Coerce a decoded plist value into JSON-serializable types; TypeError on anything else."""
+    """Coerce decoded CloudKit and plist values into JSON-serializable types; TypeError on anything else."""
     if value is None or isinstance(value, str | int | float | bool):
         return value
     if isinstance(value, bytes):
