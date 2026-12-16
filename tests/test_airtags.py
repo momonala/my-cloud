@@ -283,8 +283,7 @@ def test_locate_rewrites_account_file_only_when_state_changed(monkeypatch, tmp_p
 class _IdentityProvider:
     """A LocalAnisetteProvider that only has to carry, save and restore an identity.
 
-    `prov_data` is the identity: None until Apple has provisioned one, which is
-    the distinction every test below turns on.
+    `prov_data` is the identity: None until Apple has provisioned one.
     """
 
     def __init__(self, prov_data: str | None = None, *, libs_path: Path | None = None) -> None:
@@ -292,14 +291,12 @@ class _IdentityProvider:
         self.libs_path = libs_path
 
     @classmethod
-    def from_json(cls, _val, *, libs_path: Path | None = None) -> "_IdentityProvider":
-        return cls("restored", libs_path=libs_path)
+    def from_json(cls, val: Path, *, libs_path: Path | None = None) -> "_IdentityProvider":
+        return cls(json.loads(val.read_text())["prov_data"], libs_path=libs_path)
 
     def to_json(self, dst=None):
         payload = {"type": "aniLocal", "prov_data": self.prov_data}
-        if isinstance(dst, Path):
-            dst.write_text(json.dumps(payload))
-        elif dst is not None:
+        if dst is not None:
             json.dump(payload, dst)
         return payload
 
@@ -313,42 +310,61 @@ def identity(monkeypatch, tmp_path: Path) -> Path:
     return state
 
 
-def test_a_provisioned_identity_is_saved_for_the_next_attempt(identity: Path) -> None:
-    """A login that fails after this point must not cost another identity."""
-    airtags._save_anisette_identity(_IdentityProvider("issued-by-apple"))
+@pytest.mark.parametrize(
+    ("prov_data", "saved"),
+    [("issued-by-apple", True), (None, False)],
+    ids=["provisioned", "not_yet_provisioned"],
+)
+def test_only_a_provisioned_identity_is_saved(identity: Path, prov_data: str | None, saved: bool) -> None:
+    """A file of nulls would look like a saved identity and suppress the real one."""
+    airtags._save_anisette_identity(_IdentityProvider(prov_data))
+
+    assert identity.exists() is saved
+    if saved:
+        assert json.loads(identity.read_text())["prov_data"] == "issued-by-apple"
+        # It is the device Apple knows us by, so it is nobody else's to read.
+        assert identity.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize(
+    ("contents", "reused"),
+    [
+        (None, None),
+        (json.dumps({"type": "aniLocal", "prov_data": "issued-by-apple"}), "issued-by-apple"),
+        ("{ this is not json", None),
+    ],
+    ids=["absent", "saved", "unreadable"],
+)
+def test_a_saved_identity_is_reused_and_anything_else_provisions_afresh(
+    identity: Path, contents: str | None, reused: str | None
+) -> None:
+    """Provisioning on every retry gets the account throttled; a bad file must not fail the login."""
+    if contents is not None:
+        identity.write_text(contents)
+
+    assert airtags._login_anisette().prov_data == reused
+
+
+def test_a_login_that_fails_after_provisioning_still_keeps_the_identity(
+    identity: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Apple can answer the login with a 503 after issuing the identity; the retry must reuse it."""
+
+    class _FailingAccount:
+        def __init__(self, provider: _IdentityProvider) -> None:
+            self.provider = provider
+
+        def login(self, username: str, password: str) -> None:
+            self.provider.prov_data = "issued-by-apple"
+            raise RuntimeError("503 from GSA")
+
+    monkeypatch.setattr(airtags, "_ACCOUNT_FILE", tmp_path / "findmy_account.json")
+    monkeypatch.setattr(airtags, "SESSION_DIR", tmp_path)
+    monkeypatch.setattr(airtags, "is_macos_14_plus", lambda: True)
+    monkeypatch.setattr(airtags, "require_credentials", lambda: ("user", "password"))
+    monkeypatch.setattr(airtags, "AppleAccount", _FailingAccount)
+
+    with pytest.raises(RuntimeError, match="503"):
+        airtags._ensure_session()
 
     assert json.loads(identity.read_text())["prov_data"] == "issued-by-apple"
-    # It is the device Apple knows us by, so it is nobody else's to read.
-    assert identity.stat().st_mode & 0o077 == 0
-
-
-def test_an_identity_that_does_not_exist_yet_is_not_written(identity: Path) -> None:
-    """A file of nulls would look like a saved identity and suppress the real one."""
-    airtags._save_anisette_identity(_IdentityProvider(None))
-
-    assert not identity.exists()
-
-
-def test_a_saved_identity_is_reused_rather_than_provisioned_again(identity: Path) -> None:
-    """Provisioning on every retry is what gets the account throttled."""
-    identity.write_text(json.dumps({"type": "aniLocal", "prov_data": "issued-by-apple"}))
-
-    assert airtags._login_anisette().prov_data == "restored"
-
-
-def test_no_saved_identity_means_a_fresh_one(identity: Path) -> None:
-    assert airtags._login_anisette().prov_data is None
-
-
-def test_an_unreadable_identity_falls_back_to_provisioning(
-    identity: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Provisioning again is the fallback, so a bad file must not fail the login."""
-    identity.write_text("{ this is not json")
-
-    def _unreadable(*_args, **_kwargs):
-        raise ValueError("bad state")
-
-    monkeypatch.setattr(airtags.LocalAnisetteProvider, "from_json", _unreadable)
-
-    assert airtags._login_anisette().prov_data is None

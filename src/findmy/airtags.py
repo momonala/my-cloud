@@ -231,10 +231,11 @@ def _ensure_session() -> None:
     username, password = require_credentials()
     provider = _login_anisette()
     account = AppleAccount(provider)
-    state = account.login(username, password)
-    # Before the 2FA dance, not after: logging in is what provisions the
-    # identity, and everything after here is a step that can fail.
-    _save_anisette_identity(provider)
+    try:
+        state = account.login(username, password)
+    finally:
+        # Logging in is what provisions the identity, and it can fail after doing so.
+        _save_anisette_identity(provider)
 
     if state == LoginState.REQUIRE_2FA:
         if not sys.stdin.isatty():
@@ -259,18 +260,9 @@ def _ensure_session() -> None:
 def _login_anisette() -> LocalAnisetteProvider:
     """The provider, carrying the device identity an earlier run was issued.
 
-    Every `LocalAnisetteProvider` built without saved state provisions a fresh
-    virtual device with Apple. Doing that once is the point; doing it on every
-    attempt is what gets the account throttled, and a login that fails after
-    2FA -- Apple answering the GSA call with a 503, say -- used to leave nothing
-    behind, so each retry burned another identity and made the next 503 likelier.
-
-    A state file this version cannot read is not worth failing a login over:
-    provisioning again is exactly the fallback.
-
-    Only the first login goes through here. Once `_ACCOUNT_FILE` exists the
-    identity travels inside it, and `_get_anisette_provider` is what rebuilds a
-    provider from it.
+    A provider built without saved state provisions a new virtual device with Apple,
+    and doing that on every attempt gets the account throttled. Only the first login
+    comes here; after that the identity travels inside `_ACCOUNT_FILE`.
     """
     if _ANISETTE_STATE.exists():
         try:
@@ -318,7 +310,7 @@ _anisette_provider: LocalAnisetteProvider | None = None
 _anisette_uses = 0
 # Header generations per provider before the VM is rebuilt. Each generation
 # leaks ~40-50 kB of emulator JIT buffer; 200 caps that at ~10 MB for the price
-# of one rebuild every few hours. See "Why memory saw-tooths" in docs/find-my.md.
+# of one rebuild every few hours.
 _ANISETTE_MAX_USES = 200
 
 
@@ -333,8 +325,7 @@ def _get_anisette_provider(state: dict[str, Any]) -> LocalAnisetteProvider:
     Both teardown lines are required, and dropping either makes memory worse
     than no recycling -- `Closable.__del__` resurrects a collected provider onto
     the shared event loop, and the VM is only reachable through a reference
-    cycle the counts-based collector will not trigger on. See "Why memory
-    saw-tooths" in docs/find-my.md.
+    cycle the counts-based collector will not trigger on.
     """
     global _anisette_provider, _anisette_uses
     if _anisette_provider is not None and _anisette_uses >= _ANISETTE_MAX_USES:
