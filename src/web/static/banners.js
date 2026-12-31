@@ -1,13 +1,11 @@
-// The shell's three banners (see templates/base.html).
+// The shell's two banners (see templates/base.html).
 //
-// Three elements, not one: `fatal` holds a standing problem (map init failed)
-// that stays up across refreshes, `warning` a standing notice about how the
-// server is configured, and `error` a per-refresh problem that the next
-// successful refresh clears. One shared element can't hold all three -- a
-// refresh clearing its own error would drop a standing notice with it.
+// Two elements, not one: `fatal` holds a standing problem (map init failed)
+// that stays up across refreshes, and `error` a per-refresh problem that the
+// next successful refresh clears. One shared element can't hold both -- a
+// refresh clearing its own error would drop the standing one with it.
 
 const fatalEl = document.getElementById("fatal-banner");
-const warningEl = document.getElementById("warning-banner");
 const errorEl = document.getElementById("error-banner");
 
 function show(target, message) {
@@ -25,8 +23,4 @@ export function clearError() {
 
 export function showFatalError(message) {
   show(fatalEl, message);
-}
-
-export function showWarning(message) {
-  show(warningEl, message);
 }

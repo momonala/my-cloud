@@ -9,12 +9,16 @@ import math
 import sqlite3
 import unicodedata
 from dataclasses import dataclass
+from datetime import UTC
+from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
 from flask import abort
 from flask import request
 
+from src.findmy.alerts import is_current
+from src.findmy.alerts import radius_center
 from src.findmy.tracking import distance_from_home_m_at
 
 VALID_ALERT_TYPES = {"movement", "enter", "exit"}
@@ -75,6 +79,7 @@ def serialize_fix(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def serialize_alert(row: sqlite3.Row) -> dict[str, Any]:
+    center_lat, center_lon = radius_center(row) or (None, None)
     return {
         "id": row["id"],
         "device_id": row["device_id"],
@@ -84,6 +89,9 @@ def serialize_alert(row: sqlite3.Row) -> dict[str, Any]:
         "threshold_m": row["threshold_m"],
         "created_at": row["created_at"],
         "is_active": bool(row["is_active"]),
+        "is_current": is_current(row, datetime.now(UTC)),
+        "center_lat": center_lat,
+        "center_lon": center_lon,
         "triggered_at": row["triggered_at"],
         "anchor_lat": row["anchor_lat"],
         "anchor_lon": row["anchor_lon"],
@@ -136,7 +144,7 @@ class AlertFields:
     measures from the configured home coordinates, `"current"` tells the route
     to snapshot the device's current location as a fixed point, and `"saved"`
     keeps the alert's existing fixed point (edits only). `anchor_name` labels a
-    fixed point and is always None for `"home"`.
+    fixed point and is always None for `"home"`. A `movement` alert is always `"home"`.
     """
 
     alert_type: str
@@ -160,7 +168,7 @@ def _parse_alert_fields(payload: dict[str, Any]) -> AlertFields:
     anchor_value = payload.get("anchor", Anchor.HOME)
     if anchor_value not in set(Anchor):
         abort(400, description=f"'anchor' must be one of: {', '.join(sorted(Anchor))}.")
-    anchor = Anchor(anchor_value)
+    anchor = Anchor.HOME if alert_type == "movement" else Anchor(anchor_value)
 
     anchor_name = _parse_optional_text(payload.get("anchor_name"), "anchor_name", MAX_ANCHOR_NAME_LENGTH)
     if anchor is Anchor.HOME:

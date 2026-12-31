@@ -16,8 +16,6 @@ On top of the CLI, `uv run mycloud serve` runs a small web UI and read-only HTTP
 once-a-minute background poller and a SQLite history. The UI is a shell with a nav bar over its pages, with
 Find My as the first of them and the root URL redirecting to it — see [Serving the web UI and API](#serving-the-web-ui-and-api).
 
-Last Updated: 2026-09-04
-
 ## Prerequisites
 
 - Python 3.13 — pinned in `pyproject.toml` as `>=3.13,<3.14` (`cryptography` has no 3.14 wheel yet)
@@ -44,6 +42,7 @@ HOME_LATITUDE=52.52000
 HOME_LONGITUDE=13.40500
 ICLOUD_USERNAME=you@example.com
 ICLOUD_PASSWORD='your-password'
+GOOGLE_MAPS_API_KEY=your-key
 ```
 
 `HOME_LATITUDE`/`HOME_LONGITUDE` are the reference point every reported distance is measured from. Both are required; the app won't start without them.
@@ -60,7 +59,7 @@ cp .env.example .env
 
 ## Running
 
-One entry point, `findmy`, with a command per source:
+One entry point, `mycloud`, with a command per source:
 
 ```bash
 uv run mycloud devices          # iCloud devices only
@@ -128,9 +127,9 @@ page shares stays at the top level. Adding a page can't collide with an existing
 |-------|---------|
 | `GET /` | Redirects to `/findmy` |
 | `GET /findmy` | The Find My dashboard described below (`GET /dashboard` 301s here) |
-| `GET /api/config` | Basemap keys and styles, for any page that draws a map |
+| `GET /api/config` | The Google map types on offer, for any page that draws a map |
 | `GET /api/tiles/google/<map_type>/<z>/<x>/<y>` | One proxied Google basemap tile (see below) |
-| `GET /api/findmy/config` | Home coordinates to center the map on, and whether Telegram alerting is configured |
+| `GET /api/findmy/config` | Home coordinates to center the map on |
 | `GET /api/findmy/status` | When the poller last completed a fetch cycle |
 | `GET /api/findmy/locations` | Latest known fix for every device, including its distance from home |
 | `GET /api/findmy/locations/<id>` | Latest known fix for one device (404 if `id` is unknown) |
@@ -150,21 +149,24 @@ Devices are identified by Apple's own stable ID — `device.data["id"]` for iClo
 
 `GET /findmy` (`src/web/findmy/`) is a plain client-side page calling the JSON routes above — no build step,
 no framework, just ES modules and one stylesheet on top of the shell's. A device list (checkbox to show/hide, "Only" to
-isolate one) sits next to a [Leaflet](https://leafletjs.com/)/OpenStreetMap map with a time-range filter (1h /
-6h / 24h / 7d / all) so a long-running poller's history doesn't overwhelm it. It loads Leaflet and map tiles
-from CDNs, so it needs internet access.
+isolate one) sits next to a [Leaflet](https://leafletjs.com/) map with a time-range filter (1h /
+6h / 24h / 7d / all) so a long-running poller's history doesn't overwhelm it. Leaflet comes
+from a CDN, so the page needs internet access.
 
-The style picker offers free CARTO/OSM rasters by default. Two optional keys add more: `MAPTILER_API_KEY`
-(sent to the browser, tiles fetched direct) and `GOOGLE_MAPS_API_KEY` for Google's Map Tiles API. Google's
-tiles can't be fetched direct — each needs a server-minted session token and is billed per request — so
-`src/maps/google_tiles.py` caches the token and `GET /api/tiles/google/<map_type>/<z>/<x>/<y>` proxies the image,
-keeping the billable key server-side. Downloads are cached to `data/google_tiles/` (joblib) and pruned at
-30 days on boot, so the cache survives restarts and is shared across browsers; the response also carries a
-30-day `Cache-Control` so a warm browser skips the proxy hop entirely. Google's free allowance is 100k tile
-requests/month and a dashboard centred on one home area converges on a few hundred tiles, so cache hits are
-what keep it free. Which styles exist is the server's call — `GET /api/config` reports `google_map_types` and
-the page renders whatever it's given. The route is shell-level rather than Find My's, since any page with a
-map wants the same basemaps. `google_tiles_downloaded` vs `google_tiles_served` is the hit rate.
+The map is Google's, through the Map Tiles API, and needs `GOOGLE_MAPS_API_KEY` in `.env`. Each tile needs a
+server-minted session token and is billed per request, so `src/maps/google_tiles.py` caches the token and
+`GET /api/tiles/google/<map_type>/<z>/<x>/<y>` proxies the image, keeping the key server-side. Downloads are
+cached to `data/google_tiles/` (joblib) and pruned at 30 days on boot, so the cache survives restarts and is
+shared across browsers; the response also carries a 30-day `Cache-Control`, so a warm browser skips the proxy.
+Google's free allowance is 100k tile requests a month, and a dashboard centred on one home area converges on a
+few hundred tiles, so cache hits are what keep it free. Which map types exist is the server's call: the page
+renders whatever `GET /api/config` reports. The route is shell-level rather than Find My's, since any page with
+a map wants the same basemaps. `google_tiles_downloaded` vs `google_tiles_served` is the hit rate.
+
+The same API serves the Find My mini app in Hub, on the iPhone. Alerts reach
+the phone as notifications through service-monitor's `POST /api/alert` on the same machine (`service_monitor_url`
+in `pyproject.toml`), which holds the Apple push key. If it can't be reached, the alert is logged and still shows
+as triggered on the dashboard, and is not sent again.
 
 ```mermaid
 flowchart LR
@@ -200,7 +202,7 @@ server (see `src/core/telemetry.py`), separate from the location data it tracks 
 `src/core/telemetry.py` is imported once per process entry point (`web/app.py`, `findmy/poller.py`) — each import calls
 `spyglass.initialize()` exactly once, which attaches a log-shipping handler to the root logger and creates the
 shared `metrics` collector; every module in that process gets remote log shipping for free via propagation, and
-imports `metrics` from `src.telemetry` when it needs to emit a counter or timing. Don't call `initialize()` a
+imports `metrics` from `src.core.telemetry` when it needs to emit a counter or timing. Don't call `initialize()` a
 second time within the same process — it isn't idempotent and would attach a duplicate log handler.
 
 Metrics emitted (stat names auto-prefixed `my-cloud.{function}.*`):
@@ -211,7 +213,7 @@ Metrics emitted (stat names auto-prefixed `my-cloud.{function}.*`):
 | `run_forever.failure` / `consecutive_failures` | `poller.py` | Poll-cycle failure count and the live backoff streak |
 | `check_alerts.movement_triggered` | `alerts.py` | A device moved past its configured threshold (cooldown-gated) |
 | `check_alerts.enter_triggered` / `exit_triggered` | `alerts.py` | A device crossed into/out of a radius (edge-triggered, cooldown-gated) |
-| `_notify.telegram_failed` | `alerts.py` | An in-app alert fired but the Telegram push failed |
+| `_notify.push_failed` | `alerts.py` | An alert fired but the push to the phone failed |
 
 ## Project Structure
 
@@ -222,7 +224,7 @@ routes, and its assets; the shell owns only what every page shares.
 ```
 my-cloud/
 ├── src/
-│   ├── cli.py                    # `findmy` entry point: commands, sorting, output
+│   ├── cli.py                    # `mycloud` entry point: commands, sorting, output
 │   ├── core/                     # infrastructure, no domain knowledge
 │   │   ├── paths.py              # repo root, data/, .icloud_session/ — resolved once
 │   │   ├── config.py             # non-secret config from pyproject.toml → `config` CLI
@@ -235,10 +237,10 @@ my-cloud/
 │   │   ├── airtags.py            # trackers via findmy         → fetch_airtags()
 │   │   ├── batch_reports.py      # batched Apple report fetching, used by airtags.py
 │   │   ├── tracking.py           # shared model, distance, sorting, table renderer
-│   │   ├── db.py                 # queries over the five find-my tables
+│   │   ├── db.py                 # queries over the find-my tables
 │   │   ├── poller.py             # background fetch loop for `mycloud serve`/`mycloud poll`
 │   │   ├── alerts.py             # movement/enter/exit alert evaluation, called from poller.py
-│   │   └── telegram.py           # alert delivery
+│   │   └── push.py               # alert delivery to the Hub iPhone app
 │   ├── maps/google_tiles.py      # session-minting + disk-cached Google basemap tiles
 │   └── web/
 │       ├── app.py                # the app factory: shell routes + blueprint registration
@@ -298,11 +300,11 @@ flowchart LR
         SPD[(searchpartyd<br/>OwnedBeacons)]
     end
     subgraph App
-        FM["find_my.py<br/>fetch_devices()"]
+        FM["devices.py<br/>fetch_devices()"]
         AT["airtags.py<br/>fetch_airtags()"]
         BR["batch_reports.py<br/>locate_accessories()"]
         TR["tracking.py<br/>TrackedItem"]
-        CLI["cli.py<br/>findmy"]
+        CLI["cli.py<br/>mycloud"]
     end
 
     FMIP -->|pyicloud| FM

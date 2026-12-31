@@ -123,8 +123,7 @@ input:focus-visible {
   max-width: 320px;
 }
 
-.error-banner,
-.warning-banner {
+.error-banner {
   margin: 0;
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius);
@@ -143,14 +142,8 @@ input:focus-visible {
   color: var(--color-danger);
 }
 
-.warning-banner {
-  background: var(--color-warning-bg);
-  color: var(--color-warning);
-}
-
 @starting-style {
-  .error-banner:not([hidden]),
-  .warning-banner:not([hidden]) {
+  .error-banner:not([hidden]) {
     opacity: 0;
     transform: translateY(calc(-1 * var(--space-2)));
   }

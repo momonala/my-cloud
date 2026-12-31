@@ -18,8 +18,6 @@ from flask.typing import ResponseReturnValue
 from src.core.db import connection
 from src.core.env import HOME_LATITUDE
 from src.core.env import HOME_LONGITUDE
-from src.core.env import TELEGRAM_API_TOKEN
-from src.core.env import TELEGRAM_CHAT_ID
 from src.findmy.db import all_latest_locations
 from src.findmy.db import create_alert
 from src.findmy.db import get_alert
@@ -45,14 +43,8 @@ bp = Blueprint("findmy_api", __name__, url_prefix="/api/findmy")
 
 @bp.get("/config")
 def get_config() -> ResponseReturnValue:
-    """This feature's own settings. Map keys come from the shell's /api/config."""
-    return jsonify(
-        {
-            "home_latitude": HOME_LATITUDE,
-            "home_longitude": HOME_LONGITUDE,
-            "telegram_configured": bool(TELEGRAM_API_TOKEN and TELEGRAM_CHAT_ID),
-        }
-    )
+    """This feature's own settings. Map types come from the shell's /api/config."""
+    return jsonify({"home_latitude": HOME_LATITUDE, "home_longitude": HOME_LONGITUDE})
 
 
 @bp.get("/status")

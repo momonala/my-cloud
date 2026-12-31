@@ -5,7 +5,7 @@
 // comes from /static/*.js, which every page uses. Everything below is this
 // page alone: the map, the device sidebar and the alert list.
 
-import { clearError, showError, showFatalError, showWarning } from "/static/banners.js";
+import { clearError, showError, showFatalError } from "/static/banners.js";
 import {
   createActions,
   createButton,
@@ -54,10 +54,6 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
   // Which device/item is auto-selected on first load, per tab -- lets the
   // dashboard open with a sensible default view instead of an empty map.
   const DEFAULT_SELECTED_NAME_BY_SOURCE = { item: "Ema" };
-  // A movement alert is an instantaneous event, not a standing state (unlike
-  // enter/exit, which carry `is_active`) -- this is how long its marker
-  // highlight and "Triggered" status stay shown after the fact.
-  const ALERT_RECENT_MS = 10 * 60 * 1000;
   // Mirrors MAX_ICON_LENGTH in src/web/findmy/schemas.py, which rejects anything longer.
   const ICON_MAX_LENGTH = 16;
   // Mirrors MAX_ANCHOR_NAME_LENGTH in src/web/findmy/schemas.py.
@@ -76,7 +72,6 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
     selected: new Set(),
     sort: { key: "name", direction: "asc" },
     activeTab: "item",
-    home: null,
     showHistory: true,
     alerts: [],
     // Set when an alert row is clicked, so the map keeps showing that one
@@ -195,7 +190,7 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
   async function initMap() {
     let center = FALLBACK_CENTER;
     try {
-      // Two routes, one for the shell's map keys and one for this page's own
+      // Two routes, one for the shell's map types and one for this page's own
       // settings -- fetched together so the map still opens in one round trip.
       const [shellConfig, pageConfig] = await Promise.all([
         fetchJson("/api/config"),
@@ -205,13 +200,9 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
       if (!isFiniteCoordinate(config.home_latitude) || !isFiniteCoordinate(config.home_longitude)) {
         throw new Error("Server returned non-numeric home coordinates.");
       }
-      state.home = { latitude: config.home_latitude, longitude: config.home_longitude };
       center = [config.home_latitude, config.home_longitude];
-      if (!config.telegram_configured) {
-        showWarning("Telegram alerts aren't configured on the server -- triggered alerts will only show here.");
-      }
-      addMapTilerStyles(config.maptiler_key);
-      addGoogleStyles(config.google_map_types);
+      mapTypes = config.google_map_types;
+      if (mapTypes.length === 0) showFatalError("No Google Maps key is configured on the server.");
     } catch (error) {
       console.error("Failed to load the map configuration", error);
       showFatalError("Could not load home coordinates; centering the map on (0, 0).");
@@ -220,7 +211,10 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
     // Default zoom control sits top-left, right under the sidebar.
     map = L.map("map", { center, zoom: DEFAULT_ZOOM, zoomControl: false });
     L.control.zoom({ position: "bottomright" }).addTo(map);
-    applyMapStyle(DEFAULT_MAP_STYLE_KEY);
+    if (mapTypes.length > 0) {
+      tileLayer = L.tileLayer(tileUrl(mapTypes[0].type), { attribution: GOOGLE_ATTRIBUTION, maxZoom: 20 });
+      tileLayer.addTo(map);
+    }
     trackLayerGroup = L.layerGroup().addTo(map);
     // Clicking the map (not a marker) dismisses the default-shown current-
     // position tooltips; they come back on the next render (poll refresh or
@@ -238,102 +232,15 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
 
   // --- Map style picker ------------------------------------------------------
 
-  const OSM_ATTRIBUTION =
-    '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
-  const CARTO_ATTRIBUTION = `&copy; <a href="https://carto.com/attributions">CARTO</a> ${OSM_ATTRIBUTION}`;
-  const MAPTILER_ATTRIBUTION =
-    '&copy; <a href="https://www.maptiler.com/copyright/" target="_blank" rel="noopener noreferrer">MapTiler</a> ' +
-    OSM_ATTRIBUTION;
   const GOOGLE_ATTRIBUTION = "Map data &copy; Google";
 
-  const MAP_STYLES = [
-    {
-      key: "voyager",
-      label: "Voyager",
-      url: "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png",
-      attribution: CARTO_ATTRIBUTION,
-    },
-    {
-      key: "dark",
-      label: "Dark Matter",
-      url: "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
-      attribution: CARTO_ATTRIBUTION,
-      boostContrast: true,
-    },
-    {
-      key: "positron",
-      label: "Positron",
-      url: "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png",
-      attribution: CARTO_ATTRIBUTION,
-    },
-    {
-      key: "osm",
-      label: "OpenStreetMap",
-      url: "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-      attribution: OSM_ATTRIBUTION,
-    },
-  ];
+  // The server owns which types exist, the first being the default, and proxies
+  // the tiles so the billable key never reaches the browser (src/maps/google_tiles.py).
+  let mapTypes = [];
+  let tileLayer = null;
 
-  // MapTiler tiles are far more reliable than raw OSM (their own CDN, generous
-  // free tier), but need an API key -- only offer them once the server says
-  // one is configured (see MAPTILER_API_KEY in src/env.py).
-  const MAPTILER_STYLES = [
-    { key: "maptiler-streets", label: "MapTiler Streets", path: "maps/streets-v2/{z}/{x}/{y}.png" },
-    { key: "maptiler-outdoor", label: "MapTiler Outdoor", path: "maps/outdoor-v2/{z}/{x}/{y}.png" },
-    { key: "maptiler-satellite", label: "MapTiler Satellite", path: "maps/satellite/{z}/{x}/{y}.jpg" },
-    { key: "maptiler-dataviz", label: "MapTiler Dataviz", path: "maps/dataviz/{z}/{x}/{y}.png" },
-  ];
-
-  function addMapTilerStyles(key) {
-    if (!key) return;
-    appendStyles(
-      "maptiler-",
-      MAPTILER_STYLES.map(({ key: styleKey, label, path }) => ({
-        key: styleKey,
-        label,
-        url: `https://api.maptiler.com/${path}?key=${key}`,
-        attribution: MAPTILER_ATTRIBUTION,
-      })),
-    );
-  }
-
-  // Google tiles come through the server rather than a direct CDN URL, and the
-  // server owns which types exist -- /api/config reports them
-  // (src/maps/google_tiles.py).
-  function addGoogleStyles(mapTypes) {
-    if (!mapTypes || !mapTypes.length) return;
-    appendStyles(
-      "google-",
-      mapTypes.map(({ type, label }) => ({
-        key: `google-${type}`,
-        label,
-        url: `/api/tiles/google/${type}/{z}/{x}/{y}`,
-        attribution: GOOGLE_ATTRIBUTION,
-      })),
-    );
-  }
-
-  // /config can resolve after a re-render, so adding is idempotent on the prefix.
-  function appendStyles(keyPrefix, styles) {
-    if (MAP_STYLES.some((style) => style.key.startsWith(keyPrefix))) return;
-    MAP_STYLES.push(...styles);
-    updateMapStyleDialog();
-  }
-
-  const DEFAULT_MAP_STYLE_KEY = "google-roadmap";
-  let activeTileLayer = null;
-  let activeMapStyleKey = null;
-
-  function applyMapStyle(key) {
-    const style = MAP_STYLES.find((candidate) => candidate.key === key) || MAP_STYLES[0];
-    if (activeTileLayer) map.removeLayer(activeTileLayer);
-    map.getContainer().classList.toggle("map-boost-contrast", Boolean(style.boostContrast));
-    activeTileLayer = L.tileLayer(style.url, {
-      attribution: style.attribution,
-      subdomains: "abcd",
-      maxZoom: 20,
-    }).addTo(map);
-    activeMapStyleKey = style.key;
+  function tileUrl(type) {
+    return `/api/tiles/google/${type}/{z}/{x}/{y}`;
   }
 
   let mapStyleDialog = null;
@@ -364,11 +271,8 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
   function buildMapStyleDialog() {
     const dialog = createDialog("map-style-dialog", "Map settings");
 
-    const styleSelect = createSelect(MAP_STYLES.map((style) => [style.key, style.label]));
-    styleSelect.addEventListener("change", () => {
-      applyMapStyle(styleSelect.value);
-      updateMapStyleDialog();
-    });
+    const styleSelect = createSelect(mapTypes.map(({ type, label }) => [type, label]));
+    styleSelect.addEventListener("change", () => tileLayer.setUrl(tileUrl(styleSelect.value)));
 
     dialog.append(
       sectionTitle("Map style"),
@@ -382,15 +286,9 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
     return dialog;
   }
 
-  function updateMapStyleDialog() {
-    const select = mapStyleDialog?.querySelector(".dialog-select");
-    if (select && activeMapStyleKey) select.value = activeMapStyleKey;
-  }
-
   function openMapStyleDialog(triggerElement) {
     mapStyleDialog ??= buildMapStyleDialog();
     mapStyleDialogTrigger = triggerElement;
-    updateMapStyleDialog();
     mapStyleDialog.showModal();
   }
 
@@ -492,11 +390,7 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
 
       let center = null;
       if (RADIUS_ALERT_TYPES.has(alert.alert_type)) {
-        if (isFiniteCoordinate(alert.anchor_lat) && isFiniteCoordinate(alert.anchor_lon)) {
-          center = [alert.anchor_lat, alert.anchor_lon];
-        } else if (state.home) {
-          center = [state.home.latitude, state.home.longitude];
-        }
+        center = [alert.center_lat, alert.center_lon];
       } else if (
         alert.alert_type === "movement" &&
         focusDevice &&
@@ -882,21 +776,8 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
     return RADIUS_ALERT_TYPES.has(alert.alert_type) ? `${rule} of ${anchorLabel(alert)}` : rule;
   }
 
-  // `is_active` always means "currently inside the anchor radius" (see
-  // src/alerts.py). That's the alarm condition for `enter` alerts, but for
-  // `exit` alerts the alarm condition is the opposite -- currently *outside*.
-  function isRadiusAlertAlarmed(alert) {
-    return alert.alert_type === "enter" ? alert.is_active : !alert.is_active;
-  }
-
-  function isAlertFlagged(alert) {
-    if (RADIUS_ALERT_TYPES.has(alert.alert_type)) return isRadiusAlertAlarmed(alert);
-    if (!alert.triggered_at) return false;
-    return Date.now() - new Date(alert.triggered_at).getTime() < ALERT_RECENT_MS;
-  }
-
   function deviceHasActiveAlert(deviceId) {
-    return state.alerts.some((alert) => alert.device_id === deviceId && isAlertFlagged(alert));
+    return state.alerts.some((alert) => alert.device_id === deviceId && alert.is_current);
   }
 
   // Kept separate from the "last triggered" time (below): the subtitle is a
@@ -904,7 +785,7 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
   // runs past the end.
   function alertStateText(alert) {
     if (RADIUS_ALERT_TYPES.has(alert.alert_type)) {
-      if (isRadiusAlertAlarmed(alert)) return alert.alert_type === "enter" ? "Inside" : "Outside";
+      if (alert.is_current) return alert.alert_type === "enter" ? "Inside" : "Outside";
       return "OK";
     }
     return alert.triggered_at ? "Triggered" : "No alert yet";
@@ -930,7 +811,7 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
 
     const avatar = document.createElement("span");
     avatar.className = "avatar";
-    avatar.classList.toggle("has-active-alert", isAlertFlagged(alert));
+    avatar.classList.toggle("has-active-alert", alert.is_current);
     avatar.textContent = alert.device_icon || "•";
     avatar.setAttribute("aria-hidden", "true");
 
@@ -941,7 +822,7 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
     name.textContent = alert.device_name;
     const subtitle = document.createElement("span");
     subtitle.className = "device-subtitle";
-    subtitle.classList.toggle("is-alert-active", isAlertFlagged(alert));
+    subtitle.classList.toggle("is-alert-active", alert.is_current);
     subtitle.textContent = `${alertRuleText(alert)} · ${alertStateText(alert)}`;
     text.append(name, subtitle);
 
@@ -1084,7 +965,7 @@ import { REDUCED_MOTION_QUERY, collapseRow, motionDurationMs } from "/static/mot
       if (!deviceId || !Number.isFinite(thresholdM) || thresholdM <= 0) return;
 
       const alertType = alertDialog.typeSelect.value;
-      const anchor = RADIUS_ALERT_TYPES.has(alertType) ? alertDialog.anchorSelect.value : "home";
+      const anchor = alertDialog.anchorSelect.value;
       const anchorName = anchor === "home" ? null : alertDialog.anchorNameInput.value.trim() || null;
       const fields = { alert_type: alertType, threshold_m: thresholdM, anchor, anchor_name: anchorName };
       dialog.close();

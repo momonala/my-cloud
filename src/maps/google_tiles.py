@@ -1,10 +1,9 @@
 """Google Map Tiles API: session tokens, a disk-cached raster tile fetch.
 
-Optional -- GOOGLE_MAPS_API_KEY is blank by default, in which case
-`offered_map_types()` is empty and the dashboard's style picker doesn't offer
-the Google styles at all.
+The dashboard's only basemap. Without GOOGLE_MAPS_API_KEY `offered_map_types()`
+is empty and the dashboard reports that it has no map to draw.
 
-Unlike the CARTO/MapTiler basemaps, Google's 2D tiles are not a plain
+Google's 2D tiles are not a plain
 {z}/{x}/{y} URL the browser can hit directly: each request needs a *session
 token* minted by POST /v1/createSession, and every tile is billed against a
 100k/month free allowance. So the key stays server-side, src/web/app.py proxies

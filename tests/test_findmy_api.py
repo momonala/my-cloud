@@ -33,17 +33,11 @@ def test_page_loads(client):
     assert b"Find My dashboard" in response.data
 
 
-def test_config_reports_telegram_configured_only_when_both_are_set(client, monkeypatch):
-    monkeypatch.setattr(findmy_api, "TELEGRAM_API_TOKEN", "token")
-    monkeypatch.setattr(findmy_api, "TELEGRAM_CHAT_ID", "")
+def test_config_reports_home(client):
     assert client.get("/api/findmy/config").get_json() == {
         "home_latitude": HOME_LATITUDE,
         "home_longitude": HOME_LONGITUDE,
-        "telegram_configured": False,
     }
-
-    monkeypatch.setattr(findmy_api, "TELEGRAM_CHAT_ID", "chat")
-    assert client.get("/api/findmy/config").get_json()["telegram_configured"] is True
 
 
 def test_get_unknown_location_is_404(client):
@@ -408,3 +402,18 @@ def test_delete_alert_removes_it(client, seed):
 
 def test_delete_unknown_alert_is_404(client):
     assert client.delete("/api/findmy/alerts/999").status_code == 404
+
+
+def test_alerts_report_the_point_they_measure_from(client, seed):
+    seed(make_item("tag-1", make_location(52.5, 13.4)))
+    for fields in [
+        {"alert_type": "enter"},
+        {"alert_type": "enter", "anchor": "current"},
+        {"alert_type": "movement", "anchor": "current", "anchor_name": "Work"},
+    ]:
+        client.post("/api/findmy/alerts", json={"device_id": "tag-1", "threshold_m": 100} | fields)
+
+    movement, saved, home = client.get("/api/findmy/alerts").get_json()
+    assert (home["center_lat"], home["center_lon"]) == (HOME_LATITUDE, HOME_LONGITUDE)
+    assert (saved["center_lat"], saved["center_lon"]) == (52.5, 13.4)
+    assert (movement["center_lat"], movement["anchor_lat"], movement["anchor_name"]) == (None, None, None)

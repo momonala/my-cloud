@@ -28,6 +28,7 @@ PROJECT_VERSION = _project_config["version"]
 FLASK_PORT = _tool_config["flask_port"]
 SPYGLASS_HOST = _tool_config["spyglass_host"]
 SPYGLASS_DASHBOARD_URL = _tool_config["spyglass_dashboard_url"]
+SERVICE_MONITOR_URL = _tool_config["service_monitor_url"]
 
 # What the CLI below exposes. Derived from the parsed tables rather than
 # restated, so a new `[tool.config]` key needs no change here.

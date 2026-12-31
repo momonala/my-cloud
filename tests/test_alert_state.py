@@ -1,7 +1,7 @@
 """Characterization tests for the enter/exit edge trigger in src/findmy/alerts.py.
 
-Times are hardcoded. Telegram is replaced by a fake send_telegram_message that
-records the formatted text, and the two alert writes in src/findmy/db.py and the
+Times are hardcoded. The relay is replaced by a fake that records the pushed
+message, and the two alert writes in src/findmy/db.py and the
 metrics counter are wrapped so the order of writes, metrics and sends can be
 asserted together.
 """
@@ -14,7 +14,7 @@ import pytest
 
 import src.findmy.alerts as alerts
 import src.findmy.db as db
-import src.findmy.telegram as telegram
+import src.findmy.push as push
 from src.core.env import HOME_LATITUDE
 from src.core.env import HOME_LONGITUDE
 from src.findmy.alerts import AlertState
@@ -36,8 +36,8 @@ NEXT_COOLDOWN = T0 + timedelta(seconds=300)
 FAR = (HOME_LATITUDE + 1, HOME_LONGITUDE)
 HOME = (HOME_LATITUDE, HOME_LONGITUDE)
 NEAR_HOME = (HOME_LATITUDE + 0.0001, HOME_LONGITUDE)
-ENTER_TEXT = "📍 *Item tag-1* entered the 100m radius around home"
-EXIT_TEXT = "📍 *Item tag-1* left the 100m radius around home"
+ENTER_TEXT = "Within 100 m of home"
+EXIT_TEXT = "More than 100 m from home"
 
 
 @pytest.mark.parametrize(
@@ -105,7 +105,7 @@ def test_alert_state_with_no_prior_trigger_has_no_cooldown():
 
 @pytest.fixture
 def calls(monkeypatch):
-    """Every alert write, metric and Telegram send, in the order they happened."""
+    """Every alert write, metric and push, in the order they happened."""
     recorded: list[tuple] = []
     set_alert_active = db.set_alert_active
     log_alert_event = db.log_alert_event
@@ -125,7 +125,7 @@ def calls(monkeypatch):
     monkeypatch.setattr(alerts, "metrics", FakeMetrics())
     monkeypatch.setattr(db, "set_alert_active", fake_set_alert_active)
     monkeypatch.setattr(db, "log_alert_event", fake_log_alert_event)
-    monkeypatch.setattr(telegram, "send_telegram_message", lambda text: recorded.append(("send", text)))
+    monkeypatch.setattr(push, "_send", lambda _alert, body: recorded.append(("send", body)))
     return recorded
 
 
@@ -189,6 +189,28 @@ def test_exit_alert_tracks_entry_silently_then_notifies_on_leaving(conn, calls):
         ("metric", "exit_triggered"),
         ("send", EXIT_TEXT),
     ]
+
+
+@pytest.mark.parametrize(
+    ("alert_type", "is_active", "triggered_at", "expected"),
+    [
+        ("enter", 1, None, True),
+        ("enter", 0, None, False),
+        ("exit", 1, None, False),
+        ("exit", 0, None, True),
+        ("movement", 0, None, False),
+        ("movement", 0, T0 - timedelta(minutes=9), True),
+        ("movement", 0, T0 - timedelta(minutes=11), False),
+    ],
+)
+def test_alert_is_current_while_what_it_watches_for_holds(alert_type, is_active, triggered_at, expected):
+    alert = {
+        "alert_type": alert_type,
+        "is_active": is_active,
+        "triggered_at": triggered_at and triggered_at.isoformat(),
+    }
+
+    assert alerts.is_current(alert, T0) is expected
 
 
 def test_movement_alert_refires_exactly_at_the_cooldown_boundary(conn, calls):

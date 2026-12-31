@@ -17,7 +17,7 @@ config = context.config
 if config.config_file_name is not None:
     # disable_existing_loggers=False: init_db() runs this on every app/test
     # boot, and fileConfig's default (True) would silence every logger the
-    # app itself set up (src.telegram, src.alerts, ...) the first time it ran.
+    # app itself set up (src.findmy.alerts, ...) the first time it ran.
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = None

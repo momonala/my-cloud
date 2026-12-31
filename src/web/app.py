@@ -2,7 +2,7 @@
 
 Feature routes live with their feature (src/web/findmy/), not here. This
 module owns only what every page shares -- the root redirect, the nav-bar
-context, the map keys in /api/config -- and the boot wiring: schema
+context, the map types in /api/config -- and the boot wiring: schema
 migrations, the tile cache prune, and the background poller.
 """
 
@@ -16,7 +16,6 @@ from flask.typing import ResponseReturnValue
 
 import src.core.telemetry  # noqa: F401  -- imported for its side effect: wires stdout + Spyglass logging
 from src.core.db import init_db
-from src.core.env import MAPTILER_API_KEY
 from src.findmy.poller import start_background_poller
 from src.maps.google_tiles import is_configured as google_tiles_configured
 from src.maps.google_tiles import offered_map_types
@@ -70,11 +69,6 @@ def create_app(*, start_poller: bool = True) -> Flask:
     @app.get("/api/config")
     def get_config() -> ResponseReturnValue:
         """Settings any page with a map needs. Feature settings live under /api/<feature>/config."""
-        return jsonify(
-            {
-                "maptiler_key": MAPTILER_API_KEY,
-                "google_map_types": offered_map_types(),
-            }
-        )
+        return jsonify({"google_map_types": offered_map_types()})
 
     return app

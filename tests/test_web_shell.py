@@ -33,14 +33,12 @@ def test_the_old_dashboard_url_still_reaches_the_page(client):
     assert response.headers["Location"] == "/findmy"
 
 
-def test_config_exposes_the_basemap_keys(client, monkeypatch):
-    """Map keys are shell-wide: any page that draws a map reads them from here."""
-    monkeypatch.setattr(app_module, "MAPTILER_API_KEY", "mt-key")
+def test_config_exposes_the_basemap_types(client, monkeypatch):
+    """Map types are shell-wide: any page that draws a map reads them from here."""
     monkeypatch.setattr(
         app_module, "offered_map_types", lambda: [{"type": "roadmap", "label": "Google Roadmap"}]
     )
     assert client.get("/api/config").get_json() == {
-        "maptiler_key": "mt-key",
         "google_map_types": [{"type": "roadmap", "label": "Google Roadmap"}],
     }
 

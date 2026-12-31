@@ -14,7 +14,7 @@ import pytest
 
 import src.core.db as core_db
 import src.findmy.db as db
-import src.findmy.telegram as telegram
+import src.findmy.push as push
 from src.findmy.tracking import Location
 from src.findmy.tracking import TrackedItem
 from src.web.app import create_app
@@ -49,14 +49,20 @@ def minutes_later(minutes: int) -> datetime:
 
 
 @pytest.fixture(autouse=True)
-def _no_real_telegram_credentials(monkeypatch):
-    """Blank out Telegram credentials for every test, even if `.env` has real
-    ones loaded -- alert tests that don't explicitly mock the send_*_alert
-    functions must never be able to reach the real Telegram API.
-    test_telegram.py's own tests still work: their @patch decorators target
-    the same attributes and take precedence for the duration of the test."""
-    monkeypatch.setattr(telegram, "TELEGRAM_API_TOKEN", "")
-    monkeypatch.setattr(telegram, "TELEGRAM_CHAT_ID", "")
+def relayed(monkeypatch) -> list[dict]:
+    """Every payload sent to Service Monitor's relay, which no test may really reach."""
+    payloads: list[dict] = []
+
+    class Accepted:
+        def raise_for_status(self) -> None: ...
+
+    def _post(url, *, json, timeout):
+        assert url == "http://localhost:5001/api/alert"
+        payloads.append(json)
+        return Accepted()
+
+    monkeypatch.setattr(push.requests, "post", _post)
+    return payloads
 
 
 @pytest.fixture

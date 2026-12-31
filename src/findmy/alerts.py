@@ -22,7 +22,7 @@ transition leaves the state untouched and so is retried on the next cycle,
 landing late rather than being lost.
 
 Delivery is in-app (the dashboard reads `is_active`/`triggered_at` off
-GET /alerts) plus an optional Telegram push from src/findmy/telegram.py.
+GET /alerts) plus a push to the Hub iPhone app from src/findmy/push.py.
 """
 
 import logging
@@ -38,10 +38,10 @@ import src.findmy.db as db
 from src.core.env import HOME_LATITUDE
 from src.core.env import HOME_LONGITUDE
 from src.core.telemetry import metrics
-from src.findmy.telegram import TelegramSendError
-from src.findmy.telegram import send_enter_alert
-from src.findmy.telegram import send_exit_alert
-from src.findmy.telegram import send_movement_alert
+from src.findmy.push import PushError
+from src.findmy.push import send_enter_alert
+from src.findmy.push import send_exit_alert
+from src.findmy.push import send_movement_alert
 from src.findmy.tracking import haversine_m
 
 logger = logging.getLogger(__name__)
@@ -50,6 +50,9 @@ logger = logging.getLogger(__name__)
 # type -- keeps a device flapping across a radius boundary, or drifting back
 # and forth past a movement threshold, from notifying every poll cycle.
 ALERT_COOLDOWN_S = 300
+
+# A movement alert has no standing state, so it counts as current this long after firing.
+RECENT_MOVEMENT = timedelta(minutes=10)
 
 RadiusAlertType = Literal["enter", "exit"]
 
@@ -94,6 +97,23 @@ def next_state(state: AlertState, inside: bool, now: datetime, *, alert_type: Ra
     )
 
 
+def radius_center(alert: sqlite3.Row) -> tuple[float, float] | None:
+    """The point an `enter`/`exit` alert measures from, or None for a movement alert, which has none."""
+    if alert["alert_type"] == "movement":
+        return None
+    if alert["anchor_lat"] is None:
+        return HOME_LATITUDE, HOME_LONGITUDE
+    return alert["anchor_lat"], alert["anchor_lon"]
+
+
+def is_current(alert: sqlite3.Row, now: datetime) -> bool:
+    """Whether what the alert watches for holds now: inside for `enter`, outside for `exit`, or just moved."""
+    if alert["alert_type"] == "movement":
+        triggered_at = alert["triggered_at"]
+        return triggered_at is not None and now - datetime.fromisoformat(triggered_at) < RECENT_MOVEMENT
+    return bool(alert["is_active"]) == (alert["alert_type"] == "enter")
+
+
 def check_alerts(conn: sqlite3.Connection, moved_device_ids: set[str], now: datetime) -> None:
     """Re-evaluate every alert belonging to a device that just moved."""
     for device_id in moved_device_ids:
@@ -135,9 +155,9 @@ def _check_movement(
 def _check_radius_crossing(
     conn: sqlite3.Connection, alert: sqlite3.Row, current: sqlite3.Row, now: datetime
 ) -> None:
-    anchor_lat = alert["anchor_lat"] if alert["anchor_lat"] is not None else HOME_LATITUDE
-    anchor_lon = alert["anchor_lon"] if alert["anchor_lon"] is not None else HOME_LONGITUDE
-    distance_m = haversine_m(anchor_lat, anchor_lon, current["latitude"], current["longitude"])
+    center = radius_center(alert)
+    assert center is not None
+    distance_m = haversine_m(*center, current["latitude"], current["longitude"])
     inside = distance_m <= alert["threshold_m"]
 
     state = AlertState.from_row(alert)
@@ -153,10 +173,10 @@ def _check_radius_crossing(
 
 
 def _notify(alert_id: int, send: Callable[[], None]) -> None:
-    """Best-effort Telegram push -- a down or misconfigured bot must not stop the
+    """Best-effort push -- an unreachable relay must not stop the
     rest of this cycle's alerts from being evaluated and recorded in-app."""
     try:
         send()
-    except TelegramSendError as e:
-        metrics.increment("telegram_failed")
-        logger.warning("Telegram notification failed for alert %s: %s", alert_id, e)
+    except PushError as e:
+        metrics.increment("push_failed")
+        logger.warning("Push failed for alert %s: %s", alert_id, e)

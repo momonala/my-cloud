@@ -40,6 +40,7 @@ dependencies = [
 flask_port = 5016
 spyglass_host = "localhost:5013"  # where this service's own metrics/logs are shipped
 spyglass_dashboard_url = "https://spyglass.mnalavadi.org/dashboard/my-cloud"
+service_monitor_url = "http://localhost:5001"  # relays alerts to the Hub iPhone app
 
 [build-system]
 requires = ["hatchling"]
