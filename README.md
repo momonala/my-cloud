@@ -43,19 +43,6 @@ uv run mycloud airtags --json | jq '.[] | select(.distance_m > 100)'
 
 Rows are green when seen within the hour, yellow when older and dim when there is no location.
 
-```
-                                                       AirTags
-┏━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┓
-┃ Name               ┃ Kind                    ┃ Location             ┃ Distance ┃         Age ┃ Last seen           ┃
-┡━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━┩
-│ Sunglasses         │ AirTag (2nd generation) │ 52.52000, 13.40500 │      5 m │   8 min ago │ 2026-08-12 11:39:20 │
-│ e-bike             │ AirTag (2nd generation) │ 52.52000, 13.40500 │     11 m │ 300 min ago │ 2026-08-12 06:46:50 │
-│ Spare keys outside │ Sualio Tag              │ 52.52000, 13.40500 │    103 m │  35 min ago │ 2026-08-12 11:11:50 │
-│ Pink Bike          │ ACCUTag                 │ unavailable          │        - │           - │ -                   │
-└────────────────────┴─────────────────────────┴──────────────────────┴──────────┴─────────────┴─────────────────────┘
-                                                  11 items in 9.1s
-```
-
 `./test-and-lint.sh` runs pytest, `ruff format --check` and `ruff check`, as does CI. The tests never call Apple, so the
 live fetch code is not covered.
 
