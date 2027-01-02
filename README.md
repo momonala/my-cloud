@@ -262,9 +262,6 @@ rebuilding.
 As a backstop, the systemd unit sets `MemoryMax=512M` and `Restart=always`. Normal use is about 165 MB, so hitting the
 limit means the rebuilding has stopped working, not that the limit is too low.
 
-The emulator is also why the service uses about 12% of a core. Raising `POLL_INTERVAL_SECONDS` in
-`src/findmy/poller.py` lowers both costs.
-
 ## Observability
 
 Logs and metrics go to [Spyglass](https://github.com/momonala/spyglass) through `src/core/telemetry.py`. Import
