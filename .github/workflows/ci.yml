@@ -7,5 +7,3 @@ on:
 jobs:
   python:
     uses: momonala/workflows/.github/workflows/python.yml@main
-    with:
-      python-version: '3.13'

@@ -1,23 +1,20 @@
-"""Shared fixtures and builders for the test suite.
+"""Shared fixtures and builders."""
 
-`make_item`/`make_location` were duplicated verbatim in test_api.py and
-test_db.py; they live here so the domain shape is described once. `make_item`
-takes a whole `Location` rather than loose coordinates, so a half-specified
-position (a latitude with no longitude) can't be expressed at all.
-"""
-
+import json
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 
+import httpx
 import pytest
+from app_core.db import migrate
 
-import src.core.db as core_db
-import src.findmy.db as db
-import src.findmy.push as push
-from src.findmy.tracking import Location
-from src.findmy.tracking import TrackedItem
-from src.web.app import create_app
+from src import db
+from src.app import create_app
+from src.config import MIGRATIONS
+from src.locations import record_fetch
+from src.tracking import Location
+from src.tracking import TrackedItem
 
 # Fixed so that anything deriving an age or ordering from it is deterministic.
 NOW = datetime(2026, 8, 12, 12, 0, tzinfo=UTC)
@@ -49,46 +46,54 @@ def minutes_later(minutes: int) -> datetime:
 
 
 @pytest.fixture(autouse=True)
-def relayed(monkeypatch) -> list[dict]:
-    """Every payload sent to Service Monitor's relay, which no test may really reach."""
-    payloads: list[dict] = []
-
-    class Accepted:
-        def raise_for_status(self) -> None: ...
-
-    def _post(url, *, json, timeout):
-        assert url == "http://localhost:5001/api/alert"
-        payloads.append(json)
-        return Accepted()
-
-    monkeypatch.setattr(push.requests, "post", _post)
-    return payloads
+def empty_db(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "findmy.db")
+    migrate(tmp_path / "findmy.db", MIGRATIONS)
 
 
-@pytest.fixture
-def conn(tmp_path):
-    """An open connection to a freshly initialised temp database."""
-    db_path = tmp_path / "findmy.db"
-    core_db.init_db(db_path)
-    connection = core_db.get_connection(db_path)
-    yield connection
-    connection.close()
+class Network:
+    """Answers each HTTP request with the next of `replies`: a response, an error to raise, or else a 200."""
+
+    def __init__(self):
+        self.requests: list[httpx.Request] = []
+        self.replies: list[httpx.Response | Exception] = []
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        reply = self.replies.pop(0) if self.replies else httpx.Response(200)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    @property
+    def bodies(self) -> list[dict]:
+        return [json.loads(request.content) for request in self.requests]
 
 
-@pytest.fixture
-def client(tmp_path, monkeypatch):
-    """A Flask test client backed by a temp DB, with no background poller."""
-    monkeypatch.setattr(core_db, "DB_PATH", tmp_path / "findmy.db")
-    app = create_app(start_poller=False)
-    return app.test_client()
+@pytest.fixture(autouse=True)
+def network(monkeypatch) -> Network:
+    network = Network()
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", lambda _, request: network.handle(request))
+    return network
 
 
 @pytest.fixture
-def seed(client):
-    """Write items straight to the client's database, bypassing Apple."""
+def conn():
+    with db.db_connection() as connection:
+        yield connection
+
+
+@pytest.fixture
+def client():
+    return create_app().test_client()
+
+
+@pytest.fixture
+def seed():
+    """Write items straight to the database, bypassing Apple."""
 
     def _seed(*items: TrackedItem) -> None:
-        with core_db.connection() as connection:
-            db.record_fetch(connection, list(items))
+        with db.db_connection() as connection:
+            record_fetch(connection, list(items))
 
     return _seed

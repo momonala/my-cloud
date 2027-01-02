@@ -1,8 +1,8 @@
-"""Tests for src/core/ram_files.py: what reaches disk, and when."""
+"""Tests for src/ram_files.py: what reaches disk, and when."""
 
 import os
 
-from src.core.ram_files import RamMirror
+from src.ram_files import RamMirror
 
 
 def _mirror(tmp_path, **kwargs) -> RamMirror:

@@ -1,4 +1,4 @@
-"""Tests for src/findmy/poller.py.
+"""Tests for src/poller.py.
 
 The poller is the piece that runs unattended, so the behaviour worth pinning is
 what it does when Apple fetches fail: keep the last known data, back off, and
@@ -12,8 +12,11 @@ from datetime import datetime
 
 import pytest
 
-import src.findmy.poller as poller
-from src.core.errors import MissingCredentialsError
+import src.findmy_routes as findmy_routes
+import src.poller as poller
+from src.db import db_connection
+from src.errors import MissingCredentialsError
+from src.locations import latest_location_for
 from tests.conftest import make_item
 from tests.conftest import make_location
 
@@ -66,26 +69,17 @@ def test_backoff_doubles_per_failure_up_to_the_cap(failures, expected):
     assert failed_state(failures).backoff_seconds() == expected
 
 
-def test_poll_once_records_fetched_items(tmp_path, monkeypatch):
-    import src.core.db as core_db
-    import src.findmy.db as db
-
-    monkeypatch.setattr(core_db, "DB_PATH", tmp_path / "findmy.db")
-    core_db.init_db()
+def test_poll_once_records_fetched_items(monkeypatch):
     monkeypatch.setattr(poller, "fetch_devices", lambda: [make_item("tag-1", make_location(52.5, 13.4))])
     monkeypatch.setattr(poller, "fetch_airtags", lambda: [])
 
     poller._poll_once()
 
-    with core_db.connection() as conn:
-        assert db.latest_location_for(conn, "tag-1")["latitude"] == 52.5
+    with db_connection() as conn:
+        assert latest_location_for(conn, "tag-1")["latitude"] == 52.5
 
 
-def test_poll_once_evaluates_alerts_at_a_utc_aware_now(tmp_path, monkeypatch):
-    import src.core.db as core_db
-
-    monkeypatch.setattr(core_db, "DB_PATH", tmp_path / "findmy.db")
-    core_db.init_db()
+def test_poll_once_evaluates_alerts_at_a_utc_aware_now(monkeypatch):
     monkeypatch.setattr(poller, "fetch_devices", lambda: [make_item("tag-1", make_location(52.5, 13.4))])
     monkeypatch.setattr(poller, "fetch_airtags", lambda: [])
     received = []
@@ -97,11 +91,7 @@ def test_poll_once_evaluates_alerts_at_a_utc_aware_now(tmp_path, monkeypatch):
     assert received[0].tzinfo == UTC
 
 
-def test_run_forever_records_when_a_cycle_succeeded(tmp_path, monkeypatch):
-    import src.core.db as core_db
-
-    monkeypatch.setattr(core_db, "DB_PATH", tmp_path / "findmy.db")
-    core_db.init_db()
+def test_run_forever_records_when_a_cycle_succeeded(monkeypatch):
     state = failed_state(2)
     stop_event = threading.Event()
     monkeypatch.setattr(poller, "_poll_once", stop_event.set)
@@ -146,40 +136,7 @@ def test_run_forever_survives_failures_backs_off_and_escalates_at_the_threshold(
     assert "failed 3 times in a row" in caplog.records[2].getMessage()
 
 
-def test_a_wal_connection_failure_after_a_good_poll_still_counts_as_another_failure(
-    client, monkeypatch, caplog
-):
-    import src.web.findmy.api as findmy_api
-
-    state = failed_state(2)
-    stop_event = threading.Event()
-    monkeypatch.setattr(poller, "_poll_once", stop_event.set)
-    monkeypatch.setattr(poller, "datetime", FixedClock)
-
-    def broken_connection():
-        raise OSError("disk gone")
-
-    monkeypatch.setattr(poller, "get_connection", broken_connection)
-    fake_metrics = FakeMetrics()
-    monkeypatch.setattr(poller, "metrics", fake_metrics)
-    waits = []
-    monkeypatch.setattr(stop_event, "wait", waits.append)
-    monkeypatch.setattr(findmy_api, "poller_state", state)
-
-    with caplog.at_level(logging.WARNING, logger=poller.logger.name):
-        poller.run_forever(stop_event, state)
-
-    assert [record.levelno for record in caplog.records] == [logging.ERROR]
-    assert "failed 3 times in a row" in caplog.records[0].getMessage()
-    assert waits == [480]
-    assert fake_metrics.gauges == [("consecutive_failures", 3)]
-    assert fake_metrics.increments == ["failure"]
-    assert client.get("/api/findmy/status").get_json() == {"last_updated": T1.isoformat()}
-
-
 def test_the_background_thread_and_the_status_route_share_one_state(monkeypatch):
-    import src.web.findmy.api as findmy_api
-
     started = []
 
     class RecordingThread:
@@ -194,4 +151,4 @@ def test_the_background_thread_and_the_status_route_share_one_state(monkeypatch)
     stop_event = poller.start_background_poller()
 
     assert started == [(poller.run_forever, (stop_event, poller.poller_state), True)]
-    assert findmy_api.poller_state is poller.poller_state
+    assert findmy_routes.poller_state is poller.poller_state

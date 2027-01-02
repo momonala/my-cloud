@@ -10,13 +10,12 @@ Apple splits this across two unrelated systems, so this project has two backends
 
 | Source | Covers | Mechanism |
 |--------|--------|-----------|
-| `src/findmy/devices.py` | iPhones, iPads, Macs, AirPods | Classic Find My iPhone API: the device reports its own location |
-| `src/findmy/airtags.py` | AirTags, Sualio/ACCUTag/Smart Card trackers | Crowdsourced Find My network: nearby Apple devices relay encrypted BLE beacons |
+| `src/devices.py` | iPhones, iPads, Macs, AirPods | Classic Find My iPhone API: the device reports its own location |
+| `src/airtags.py` | AirTags, Sualio/ACCUTag/Smart Card trackers | Crowdsourced Find My network: nearby Apple devices relay encrypted BLE beacons |
 
 ## Quick start
 
-Needs [uv](https://github.com/astral-sh/uv) and Python 3.13 (`cryptography` has no 3.14 wheel, so `pyproject.toml` caps
-it). Reading tracker keys and the first login for trackers need macOS 14 or later, on a Mac paired with the trackers.
+Needs [uv](https://github.com/astral-sh/uv) and Python 3.14. Reading tracker keys and the first login for trackers need macOS 14 or later, on a Mac paired with the trackers.
 
 ```bash
 uv sync
@@ -43,12 +42,11 @@ uv run mycloud airtags --json | jq '.[] | select(.distance_m > 100)'
 
 Rows are green when seen within the hour, yellow when older and dim when there is no location.
 
-Run the tests with `uv run --with pytest --with pytest-cov pytest`. They never call Apple, so the live fetch code is not covered.
+Run the tests with `uv run pytest`. They never call Apple, so the live fetch code is not covered.
 
 ## Configuration
 
-Non-secret settings are under `[tool.config]` in `pyproject.toml`: the port, the Spyglass host, and the service-monitor
-URL that alerts go through.
+Non-secret settings are under `[tool.config]` in `pyproject.toml`: the port and the Spyglass host.
 
 Secrets are in `.env`:
 
@@ -89,7 +87,7 @@ attempt sends a sign-in prompt to all of the account's devices. To fix that, run
 project on the Pi.
 
 The unit sets `RuntimeDirectory=`, which gives the service a RAM copy of the session files that libraries rewrite
-constantly, to spare the SD card. Changes are written back hourly and on shutdown (`src/core/ram_files.py`).
+constantly, to spare the SD card. Changes are written back hourly and on shutdown (`src/ram_files.py`).
 
 ## How it works
 
@@ -122,7 +120,7 @@ flowchart LR
     POLL -->|alerts| SM[service-monitor] -->|push| UI
 ```
 
-Both backends return `list[TrackedItem]` (`src/findmy/tracking.py`), so the command line and the poller treat them the
+Both backends return `list[TrackedItem]` (`src/tracking.py`), so the command line and the poller treat them the
 same. An item's `location` is either a full fix (coordinates and time) or `None`.
 
 Requests never wait for Apple. The poller fetches once a minute and writes to SQLite, and the API only reads and writes
@@ -159,7 +157,7 @@ If it can't be reached, the alert is logged, still shows as triggered on the das
 ### Map tiles
 
 Google's tiles need a session token created by the server and are billed per request, with 100k free a month.
-`src/maps/google_tiles.py` gets the token, proxies each tile so the key stays on the server, and caches it in
+`src/google_tiles.py` gets the token, proxies each tile so the key stays on the server, and caches it in
 `data/google_tiles/` for 30 days. Compare the `google_tiles_downloaded` and `google_tiles_served` metrics for the cache
 hit rate.
 
@@ -167,11 +165,8 @@ The dashboard loads [Leaflet](https://leafletjs.com/) from a CDN, so it needs in
 
 ### Schema migrations
 
-[Alembic](https://alembic.sqlalchemy.org/) owns the schema (`migrations/`). `mycloud serve` and `mycloud poll` run
-`alembic upgrade head` on every start, so a deploy needs no migration step.
-
-To change the schema, run `uv run alembic revision -m "add whatever column"` and write `upgrade()` by hand with
-`op.execute("...")`. There are no ORM models, so `--autogenerate` has nothing to compare.
+`mycloud serve` and `mycloud poll` apply anything new in `migrations/` on every start, so a deploy needs no migration
+step. To change the schema, add the next numbered file there and write `upgrade()` by hand with `op.execute("...")`.
 
 ## API
 
@@ -214,7 +209,7 @@ original `picklepete/pyicloud`.
 
 ### Key caching
 
-A tracker's keys are fixed when it is paired. `src/findmy/airtags.py` caches them in `.icloud_session/trackers.json`
+A tracker's keys are fixed when it is paired. `src/airtags.py` caches them in `.icloud_session/trackers.json`
 and reads the Keychain only on the first run or when refreshing keys. Nothing else writes that file.
 
 **`trackers.json` holds the master keys in plain text.** Anyone with it can locate those trackers for as long as they
@@ -239,7 +234,7 @@ again. Keep `trackers.json`: a Mac that never paired the trackers can't recreate
 
 `findmy`'s own `fetch_location()` looks up one tracker at a time, with one request per 290 keys. Apple's endpoint
 accepts a list of key groups, and the 290-key cap applies to each group rather than the request.
-`src/findmy/batch_reports.py` uses that: one request round for everyone's newest keys, then one sweep of the past week
+`src/batch_reports.py` uses that: one request round for everyone's newest keys, then one sweep of the past week
 for the trackers that didn't answer. On 11 trackers this cut about 27 requests to 3, and 14.1 s to 9.1 s.
 
 It relies on `findmy` internals (`fetch_raw_reports`, `LocationReport.decrypt`, `update_alignment`), so `findmy` is
@@ -254,7 +249,7 @@ network.
 Memory climbs by a few MB an hour and then drops back, forever. This is expected.
 
 Each Anisette header leaves 40-50 kB in the emulator's code buffer, which is only freed with the emulator itself. Left
-alone, the process grows by about 69 MB a day. `_get_anisette_provider` in `src/findmy/airtags.py` therefore rebuilds
+alone, the process grows by about 69 MB a day. `_get_anisette_provider` in `src/airtags.py` therefore rebuilds
 the emulator every 200 uses, which caps the buffer at about 10 MB. Both cleanup steps there are needed, the explicit
 release and the `gc.collect()`. Without either one, old emulators pile up and memory use is worse than with no
 rebuilding.
@@ -264,9 +259,8 @@ limit means the rebuilding has stopped working, not that the limit is too low.
 
 ## Observability
 
-Logs and metrics go to [Spyglass](https://github.com/momonala/spyglass) through `src/core/telemetry.py`. Import
-`metrics` from there to add one. Never call `spyglass.initialize()` a second time in a process: it attaches a duplicate
-log handler and every line ships twice.
+Logs and metrics go to [Spyglass](https://github.com/momonala/spyglass) through `src/metrics.py`. Import `metrics` from
+there to add one.
 
 Metric names are prefixed `my-cloud.{function}.`:
 
@@ -280,30 +274,23 @@ Metric names are prefixed `my-cloud.{function}.`:
 
 ## Project structure
 
-`web/` imports `findmy/`, `maps/` and `core/`. `findmy/` imports `core/`. `core/` imports nothing from the project.
-
 ```
 my-cloud/
 ├── src/
-│   ├── cli.py                # `mycloud` entry point
-│   ├── core/                 # Config, secrets, database connection, telemetry, RAM session files
-│   ├── findmy/               # Tracking: the two backends, poller, alerts, queries
-│   ├── maps/google_tiles.py  # Map tile proxy and cache
-│   └── web/
-│       ├── app.py            # App factory
-│       ├── nav.py            # The pages the nav bar lists
-│       ├── auth.py           # Write token check
-│       ├── static/, templates/   # Shared by every page
-│       └── findmy/           # The Find My page, its API and its assets
-├── migrations/               # Alembic migrations
+│   ├── cli.py              # `mycloud` entry point
+│   ├── app.py              # Flask app
+│   ├── *_routes.py         # Pages, the Find My API and the map tiles
+│   ├── findmy_schemas.py   # What the API accepts and answers
+│   ├── auth.py             # Write token check
+│   ├── devices.py          # iCloud devices
+│   ├── airtags.py          # Trackers, with batch_reports.py for the requests
+│   ├── tracking.py         # The data model both share, and the command line's output
+│   ├── poller.py           # Fetches every minute
+│   ├── alerts.py           # Decides which alerts fire, and sends them
+│   ├── locations.py        # Queries
+│   ├── google_tiles.py     # Map tile proxy and cache
+│   └── ram_files.py        # RAM copies of the session files
+├── migrations/
+├── templates/, static/
 └── tests/
 ```
-
-### Adding a page
-
-1. Create `src/web/<feature>/` with a `pages.py` blueprint (its own `url_prefix`, `template_folder` and
-   `static_folder`) and, if needed, an `api.py` blueprint under `/api/<feature>`.
-2. Add a template that extends `base.html` and fills the `title`, `head`, `content` and `scripts` blocks. The view
-   passes `active_page=<slug>` so the nav marks it current.
-3. Add an entry to `src/web/nav.py`, and its icon to `src/web/templates/_icons.html`.
-4. Register the blueprint in `src/web/app.py`.

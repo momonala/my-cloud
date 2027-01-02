@@ -4,41 +4,27 @@ version = "0.1.0"
 description = "Personal iCloud tools: Find My tracking and a photo-library backup, behind one web app"
 authors = [{name = "Mohit Nalavadi"}]
 readme = "README.md"
-# Upper bound is deliberate: cryptography (via pyicloud) has no 3.14 wheel yet,
-# so 3.14 falls back to a Rust build that fails. Relax once wheels ship.
-requires-python = ">=3.13,<3.14"
+requires-python = ">=3.14"
 dependencies = [
-    "typer>=0.27.3",
-    "python-dotenv>=1.2.4",
-    "flask>=3.1.3",
-    "pyicloud>=2026.10.0",
-    "requests>=2.34.2",
-    # Both also arrive transitively (pydantic via pyicloud, rich via typer), but
-    # src/maps/google_tiles.py and src/findmy/tracking.py import them directly and a
-    # transitive dependency is not a contract.
-    "pydantic>=2.14.1",
-    "rich>=15.0.0",
-    # Disk cache for proxied Google map tiles (src/maps/google_tiles.py), which are
-    # billed per request.
-    "joblib>=1.6.0",
-    # Pinned exactly: src/findmy/batch_reports.py drives semi-internal APIs
-    # (fetch_raw_reports, LocationReport.decrypt, update_alignment) that this
-    # reverse-engineered library can change in a patch release.
+    "app-core[web,db]",
+    # src/batch_reports.py relies on internals that a patch release can change.
     "findmy==0.10.1",
+    "httpx>=0.28",
+    "joblib>=1.6.0",
+    "pydantic>=2.14.1",
+    "pyicloud>=2026.10.0",
+    "rich>=15.0.0",
     "spyglass",
-    # Schema migrations for data/findmy.db (see migrations/) -- run automatically
-    # by src/core/db.py's init_db() on every boot. sqlalchemy is Alembic's own
-    # dependency; the app itself still talks to sqlite directly (src/core/db.py's
-    # get_connection/connection), not through sqlalchemy.
-    "alembic>=1.20.0",
-    "sqlalchemy>=2.1.4",
+    "typer>=0.27.3",
 ]
+
+[dependency-groups]
+dev = ["pytest>=9.0", "pytest-cov>=6.0"]
 
 [tool.config]
 # Port `mycloud serve` binds by default, and the one the Cloudflare tunnel points at.
 flask_port = 5016
 spyglass_host = "localhost:5013"  # where this service's own metrics/logs are shipped
-service_monitor_url = "http://localhost:5001"  # relays alerts to the Hub iPhone app
 
 [build-system]
 requires = ["hatchling"]
@@ -49,6 +35,10 @@ packages = ["src"]
 
 [project.scripts]
 mycloud = "src.cli:main"
+
+[tool.standards.exceptions]
+start = "`mycloud serve` is one command of a larger command line"
+deps = "findmy is pinned because src/batch_reports.py relies on its internals"
 
 [tool.ruff]
 line-length = 110
@@ -94,6 +84,7 @@ exclude_lines = [
 ]
 
 [tool.uv.sources]
+app-core = { git = "https://github.com/momonala/app-core.git", branch = "main" }
 spyglass = { git = "https://github.com/momonala/spyglass.git", rev = "main" }
 
 [tool.uv]
@@ -104,14 +95,14 @@ exclude-newer-package = { certifi = false }
 secrets = [".env", ".icloud_session/"]
 
 [tool.deploy.services.main]
-run = "mycloud serve"
+run = "--no-dev mycloud serve"
 port = "flask_port"
 hostname = "my-cloud"
 
 [tool.deploy.services.main.systemd]
-# tmpfs for session files that libraries rewrite constantly; see src/core/ram_files.py.
+# tmpfs for session files that libraries rewrite constantly; see src/ram_files.py.
 RuntimeDirectory = "my-cloud"
 RuntimeDirectoryMode = "0700"
-# Backstop for Anisette VMs piling up if the recycling in src/findmy/airtags.py fails.
+# Backstop for Anisette VMs piling up if the recycling in src/airtags.py fails.
 # See "Why RAM saw-tooths" in README.md.
 MemoryMax = "512M"

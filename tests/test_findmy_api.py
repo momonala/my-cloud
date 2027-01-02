@@ -1,20 +1,14 @@
-"""Tests for the Find My JSON routes (src/web/findmy/api.py) and its page.
-
-Uses `create_app(start_poller=False)` against a temp DB (monkeypatched via
-`src.core.db.DB_PATH`) so routes are exercised without any live Apple fetch,
-and data is seeded directly through `src.findmy.db.record_fetch`. See
-tests/conftest.py for the `client`/`seed` fixtures.
-"""
+"""Tests for the Find My API and its page."""
 
 from datetime import UTC
 from datetime import datetime
 
 import pytest
 
-import src.web.auth as auth
-import src.web.findmy.api as findmy_api
-from src.core.env import HOME_LATITUDE
-from src.core.env import HOME_LONGITUDE
+import src.auth as auth
+import src.findmy_routes as findmy_routes
+from src.config import HOME_LATITUDE
+from src.config import HOME_LONGITUDE
 from tests.conftest import make_item
 from tests.conftest import make_location
 from tests.conftest import minutes_later
@@ -64,12 +58,12 @@ def test_status_falls_back_to_the_last_device_change_before_any_poll(client, see
 
 
 def test_status_prefers_the_last_poll_over_the_last_device_change(client, seed, monkeypatch):
-    import src.findmy.poller as poller
+    import src.poller as poller
 
     seed(make_item("tag-1", make_location(52.5, 13.4)))
     state = poller.PollerState()
     state.record_poll(datetime(2030, 1, 1, tzinfo=UTC))
-    monkeypatch.setattr(findmy_api, "poller_state", state)
+    monkeypatch.setattr(findmy_routes, "poller_state", state)
 
     assert client.get("/api/findmy/status").get_json() == {"last_updated": "2030-01-01T00:00:00+00:00"}
 
@@ -121,8 +115,8 @@ def test_put_icon_for_unknown_device_is_404(client):
 
 @pytest.mark.parametrize(
     "body",
-    [None, {"emoji": 42}, {"emoji": "x" * 17}, {"emoji": "a\x00b"}],
-    ids=["missing-body", "non-string", "overlong", "control-character"],
+    [[], {"emoji": 42}, {"emoji": "x" * 17}, {"emoji": "a\x00b"}],
+    ids=["not-an-object", "non-string", "overlong", "control-character"],
 )
 def test_put_icon_rejects_junk(client, seed, body):
     seed(make_item("tag-1", make_location(52.5, 13.4)))
@@ -229,18 +223,30 @@ def test_post_alert_for_unknown_device_is_404(client, anchor):
 @pytest.mark.parametrize(
     "body",
     [
-        None,
+        [],
         {"device_id": "tag-1", "alert_type": "bogus", "threshold_m": 100},
         {"device_id": "tag-1", "alert_type": "movement", "threshold_m": 0},
         {"device_id": "tag-1", "alert_type": "movement", "threshold_m": "far"},
+        {"device_id": "tag-1", "alert_type": "movement", "threshold_m": True},
+        {"device_id": "", "alert_type": "movement", "threshold_m": 100},
         {"device_id": "tag-1", "alert_type": "enter", "threshold_m": 100, "anchor": "bogus"},
     ],
-    ids=["missing-body", "alert-type", "non-positive-threshold", "non-numeric-threshold", "anchor"],
+    ids=[
+        "not-an-object",
+        "alert-type",
+        "non-positive-threshold",
+        "non-numeric-threshold",
+        "true-threshold",
+        "no-device",
+        "anchor",
+    ],
 )
 def test_post_alert_rejects_junk(client, seed, body):
     seed(make_item("tag-1", make_location(52.5, 13.4)))
 
-    assert client.post("/api/findmy/alerts", json=body).status_code == 400
+    response = client.post("/api/findmy/alerts", json=body)
+    assert response.status_code == 400
+    assert response.get_json()["error"]
 
 
 def test_put_alert_updates_it(client, seed):

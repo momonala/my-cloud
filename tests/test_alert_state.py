@@ -1,7 +1,7 @@
-"""Characterization tests for the enter/exit edge trigger in src/findmy/alerts.py.
+"""Characterization tests for the enter/exit edge trigger in src/alerts.py.
 
 Times are hardcoded. The relay is replaced by a fake that records the pushed
-message, and the two alert writes in src/findmy/db.py and the
+message, and the two alert writes in src/locations.py and the
 metrics counter are wrapped so the order of writes, metrics and sends can be
 asserted together.
 """
@@ -12,18 +12,17 @@ from datetime import timedelta
 
 import pytest
 
-import src.findmy.alerts as alerts
-import src.findmy.db as db
-import src.findmy.push as push
-from src.core.env import HOME_LATITUDE
-from src.core.env import HOME_LONGITUDE
-from src.findmy.alerts import AlertState
-from src.findmy.alerts import Transition
-from src.findmy.alerts import check_alerts
-from src.findmy.alerts import next_state
-from src.findmy.db import alerts_for_device
-from src.findmy.db import create_alert
-from src.findmy.db import record_fetch
+import src.alerts as alerts
+import src.locations as db
+from src.alerts import AlertState
+from src.alerts import Transition
+from src.alerts import check_alerts
+from src.alerts import next_state
+from src.config import HOME_LATITUDE
+from src.config import HOME_LONGITUDE
+from src.locations import alerts_for_device
+from src.locations import create_alert
+from src.locations import record_fetch
 from tests.conftest import make_item
 from tests.conftest import make_location
 from tests.conftest import minutes_later
@@ -125,7 +124,7 @@ def calls(monkeypatch):
     monkeypatch.setattr(alerts, "metrics", FakeMetrics())
     monkeypatch.setattr(db, "set_alert_active", fake_set_alert_active)
     monkeypatch.setattr(db, "log_alert_event", fake_log_alert_event)
-    monkeypatch.setattr(push, "_send", lambda _alert, body: recorded.append(("send", body)))
+    monkeypatch.setattr(alerts, "send_alert", lambda _title, body, **_: recorded.append(("send", body)))
     return recorded
 
 

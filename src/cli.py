@@ -1,9 +1,10 @@
 """Single entry point for Find My lookups: `uv run mycloud <command>`.
 
-Presentation lives here; src/findmy/devices.py and src/findmy/airtags.py just return
+Presentation lives here; src/devices.py and src/airtags.py just return
 `list[TrackedItem]`, so every command shares the same sorting and output paths.
 """
 
+import atexit
 import logging
 import signal
 import sys
@@ -12,19 +13,22 @@ import time
 from collections.abc import Callable
 
 import typer
+from app_core.db import migrate
 
-from src.core.config import FLASK_PORT
-from src.core.errors import FindMyError
-from src.findmy.airtags import fetch_airtags
-from src.findmy.airtags import has_cached_keys
-from src.findmy.airtags import is_macos_14_plus
-from src.findmy.airtags import load_trackers
-from src.findmy.devices import fetch_devices
-from src.findmy.tracking import SortKey
-from src.findmy.tracking import TrackedItem
-from src.findmy.tracking import items_to_json
-from src.findmy.tracking import render_items
-from src.findmy.tracking import sort_items
+from src.airtags import fetch_airtags
+from src.airtags import has_cached_keys
+from src.airtags import is_macos_14_plus
+from src.airtags import load_trackers
+from src.config import DB_PATH
+from src.config import FLASK_PORT
+from src.config import MIGRATIONS
+from src.devices import fetch_devices
+from src.errors import FindMyError
+from src.tracking import SortKey
+from src.tracking import TrackedItem
+from src.tracking import items_to_json
+from src.tracking import render_items
+from src.tracking import sort_items
 
 app = typer.Typer(help="Find My: locate iCloud devices and AirTags.", no_args_is_help=True)
 
@@ -102,11 +106,20 @@ def serve_command(
     """
     # Imported here, not at module scope, so plain lookups (`mycloud devices`)
     # don't pay to import Flask and wire up telemetry.
-    from src.web.app import create_app
+    from src.app import create_app
+    from src.google_tiles import is_configured
+    from src.google_tiles import prune_tile_cache
+    from src.metrics import configure_spyglass_logging
+    from src.poller import start_background_poller
 
-    _configure_server_logging()
+    configure_spyglass_logging()
     _exit_cleanly_on_sigterm()
-    create_app(start_poller=poll).run(host=host, port=port)
+    migrate(DB_PATH, MIGRATIONS)
+    if is_configured():
+        prune_tile_cache()
+    if poll:
+        atexit.register(start_background_poller().set)
+    create_app().run(host=host, port=port)
 
 
 @app.command("poll")
@@ -116,13 +129,13 @@ def poll_command() -> None:
     The counterpart to `mycloud serve --no-poll`. Needs a warm .icloud_session/,
     so run `mycloud airtags` once at the console first.
     """
-    from src.core.db import init_db
-    from src.findmy.poller import poller_state
-    from src.findmy.poller import run_forever
+    from src.metrics import configure_spyglass_logging
+    from src.poller import poller_state
+    from src.poller import run_forever
 
-    _configure_server_logging()
+    configure_spyglass_logging()
     _exit_cleanly_on_sigterm()
-    init_db()
+    migrate(DB_PATH, MIGRATIONS)
     stop_event = threading.Event()
     try:
         run_forever(stop_event, poller_state)
@@ -136,25 +149,6 @@ def refresh_keys_command() -> None:
     _prepare_keychain_access(refresh_keys=True)
     trackers = load_trackers(refresh_keys=True)
     typer.secho(f"Cached keys for {len(trackers)} trackers.", fg=typer.colors.GREEN)
-
-
-def _configure_server_logging() -> None:
-    """Set up console logging for the long-running server commands.
-
-    This lives here rather than in `create_app` so that building the app -- in a
-    test, say -- doesn't reconfigure logging for the whole process.
-    """
-    # Without a configured handler, logger.info() calls (e.g. src.findmy.poller's
-    # once-a-minute fetch log) are silently dropped -- INFO is below the
-    # logging module's default "handler of last resort" level (WARNING).
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    # Werkzeug logs every request at INFO by default, which drowns out
-    # anything else on the console; only its warnings/errors matter here.
-    logging.getLogger("werkzeug").setLevel(logging.WARNING)
-    # pyicloud logs its own "Number of devices found" line every poll cycle,
-    # duplicating src.findmy.poller's single per-cycle summary; only its
-    # warnings/errors matter here.
-    logging.getLogger("pyicloud").setLevel(logging.WARNING)
 
 
 def _exit_cleanly_on_sigterm() -> None:
@@ -191,7 +185,7 @@ def main() -> None:
         app()
     except FindMyError as error:
         # The one place domain errors become console output and an exit code;
-        # see src/core/errors.py for why the fetch layer doesn't do this itself.
+        # see src/errors.py for why the fetch layer doesn't do this itself.
         typer.secho(str(error), fg=typer.colors.RED, err=True)
         raise typer.Exit(1) from error
 

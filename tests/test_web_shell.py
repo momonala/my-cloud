@@ -1,13 +1,9 @@
-"""Tests for the shell: the root redirect, the nav, and the shared routes.
-
-Everything here is what a page gets for free by extending base.html --
-nothing in it should know about Find My beyond its entry in src/web/nav.py.
-"""
+"""Tests for the pages and the map tiles."""
 
 import re
 
-import src.web.app as app_module
-import src.web.tiles as tiles
+import src.page_routes as page_routes
+import src.tile_routes as tiles
 
 
 def _current_nav_link(body: str) -> str | None:
@@ -36,7 +32,7 @@ def test_the_old_dashboard_url_still_reaches_the_page(client):
 def test_config_exposes_the_basemap_types(client, monkeypatch):
     """Map types are shell-wide: any page that draws a map reads them from here."""
     monkeypatch.setattr(
-        app_module, "offered_map_types", lambda: [{"type": "roadmap", "label": "Google Roadmap"}]
+        page_routes, "offered_map_types", lambda: [{"type": "roadmap", "label": "Google Roadmap"}]
     )
     assert client.get("/api/config").get_json() == {
         "google_map_types": [{"type": "roadmap", "label": "Google Roadmap"}],

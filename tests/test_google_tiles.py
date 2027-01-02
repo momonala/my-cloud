@@ -1,106 +1,57 @@
-"""Tests for src/maps/google_tiles.py's session-token caching and tile fetch."""
+"""Tests for the map tiles: one session per map type, and tiles kept on disk."""
 
 import threading
 import time
-from unittest.mock import MagicMock
-from unittest.mock import patch
 
+import httpx
 import pytest
 from joblib import Memory
 
-from src.maps import google_tiles
-from src.maps.google_tiles import GoogleTilesError
-from src.maps.google_tiles import UnknownMapType
-from src.maps.google_tiles import fetch_tile
-from src.maps.google_tiles import session_token
+from src import google_tiles
+from src.google_tiles import GoogleTilesError
+from src.google_tiles import UnknownMapType
+from src.google_tiles import fetch_tile
+from src.google_tiles import session_token
 
 
 @pytest.fixture(autouse=True)
-def _isolated_caches(tmp_path):
-    """Give each test its own session cache and tile cache directory."""
-    google_tiles._sessions.clear()
+def _isolated_caches(tmp_path, monkeypatch):
+    monkeypatch.setattr(google_tiles, "GOOGLE_MAPS_API_KEY", "key-1")
+    monkeypatch.setattr(google_tiles, "_sessions", {})
     memory = Memory(tmp_path / "tiles", verbose=0)
-    with patch.object(google_tiles, "_cached_download", memory.cache(google_tiles._download_tile)):
-        yield
-    google_tiles._sessions.clear()
+    monkeypatch.setattr(google_tiles, "_cached_download", memory.cache(google_tiles._download_tile))
 
 
-def _session_response(token: str = "sess-1", *, expires_in: float = 3600.0) -> MagicMock:
-    payload = {"session": token, "expiry": str(time.time() + expires_in)}
-    return MagicMock(ok=True, json=MagicMock(return_value=payload))
+def _session(token: str = "sess-1", *, expires_in: float = 3600.0) -> httpx.Response:
+    return httpx.Response(200, json={"session": token, "expiry": str(time.time() + expires_in)})
 
 
-def _tile_response(status: int, body: bytes = b"", content_type: str = "image/png") -> MagicMock:
-    return MagicMock(
-        ok=status == 200, status_code=status, content=body, headers={"Content-Type": content_type}, text=""
-    )
+def _tile(body: bytes, content_type: str = "image/png") -> httpx.Response:
+    return httpx.Response(200, content=body, headers={"Content-Type": content_type})
 
 
-@patch("src.maps.google_tiles.GOOGLE_MAPS_API_KEY", "key-1")
-@patch("src.maps.google_tiles.requests.post")
-def test_session_token_is_minted_once_and_reused(mock_post):
-    mock_post.return_value = _session_response()
-    assert session_token("roadmap") == "sess-1"
-    assert session_token("roadmap") == "sess-1"
-    assert mock_post.call_count == 1
-    assert mock_post.call_args.kwargs["json"]["mapType"] == "roadmap"
+def test_each_map_type_gets_one_session_which_is_reused(network):
+    network.replies = [_session("road"), _session("sat")]
+    assert [session_token(name) for name in ("roadmap", "satellite", "roadmap")] == ["road", "sat", "road"]
+    assert [body["mapType"] for body in network.bodies] == [
+        "roadmap",
+        "satellite",
+    ]
 
 
-@patch("src.maps.google_tiles.GOOGLE_MAPS_API_KEY", "key-1")
-@patch("src.maps.google_tiles.requests.post")
-def test_each_map_type_gets_its_own_session(mock_post):
-    mock_post.side_effect = [_session_response("road"), _session_response("sat")]
-    assert session_token("roadmap") == "road"
-    assert session_token("satellite") == "sat"
-    assert session_token("roadmap") == "road"
-
-
-@patch("src.maps.google_tiles.GOOGLE_MAPS_API_KEY", "key-1")
-@patch("src.maps.google_tiles.requests.post")
-def test_session_token_is_reminted_once_near_expiry(mock_post):
+def test_session_token_is_reminted_near_expiry(network):
     # Inside _EXPIRY_MARGIN_S of expiry, so still valid to Google but due here.
-    mock_post.side_effect = [_session_response("old", expires_in=60), _session_response("new")]
-    assert session_token("roadmap") == "old"
-    assert session_token("roadmap") == "new"
+    network.replies = [_session("old", expires_in=60), _session("new")]
+    assert [session_token("roadmap"), session_token("roadmap")] == ["old", "new"]
 
 
-@patch("src.maps.google_tiles.GOOGLE_MAPS_API_KEY", "key-1")
-@patch("src.maps.google_tiles.requests.get")
-@patch("src.maps.google_tiles.requests.post")
-def test_a_cached_tile_is_not_downloaded_twice(mock_post, mock_get):
-    mock_post.return_value = _session_response()
-    mock_get.return_value = _tile_response(200, b"PNG")
-    assert fetch_tile("roadmap", 5, 1, 2) == (b"PNG", "image/png")
-    assert fetch_tile("roadmap", 5, 1, 2) == (b"PNG", "image/png")
-    assert mock_get.call_count == 1
-
-
-@patch("src.maps.google_tiles.GOOGLE_MAPS_API_KEY", "key-1")
-@patch("src.maps.google_tiles.requests.get")
-@patch("src.maps.google_tiles.requests.post")
-def test_a_failed_tile_is_not_cached(mock_post, mock_get):
-    mock_post.return_value = _session_response()
-    mock_get.side_effect = [_tile_response(500), _tile_response(200, b"PNG")]
-    with pytest.raises(GoogleTilesError):
-        fetch_tile("roadmap", 5, 1, 2)
-    assert fetch_tile("roadmap", 5, 1, 2)[0] == b"PNG"
-
-
-def test_offered_map_types_depend_on_a_configured_key():
-    with patch("src.maps.google_tiles.GOOGLE_MAPS_API_KEY", ""):
-        assert google_tiles.offered_map_types() == []
-    with patch("src.maps.google_tiles.GOOGLE_MAPS_API_KEY", "key-1"):
-        assert [entry["type"] for entry in google_tiles.offered_map_types()] == list(google_tiles._MAP_TYPES)
-
-
-@patch("src.maps.google_tiles.GOOGLE_MAPS_API_KEY", "key-1")
-@patch("src.maps.google_tiles.requests.post")
-def test_concurrent_callers_mint_one_session_between_them(mock_post):
-    def _slow_mint(*_args, **_kwargs):
+def test_concurrent_callers_mint_one_session_between_them(network, monkeypatch):
+    def _slow_mint(_, request):
         time.sleep(0.05)
-        return _session_response()
+        network.requests.append(request)
+        return _session()
 
-    mock_post.side_effect = _slow_mint
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", _slow_mint)
     tokens: list[str] = []
     threads = [threading.Thread(target=lambda: tokens.append(session_token("roadmap"))) for _ in range(8)]
     for thread in threads:
@@ -109,66 +60,58 @@ def test_concurrent_callers_mint_one_session_between_them(mock_post):
         thread.join()
 
     assert tokens == ["sess-1"] * 8
-    assert mock_post.call_count == 1
+    assert len(network.requests) == 1
 
 
-@patch("src.maps.google_tiles.GOOGLE_MAPS_API_KEY", "key-1")
+def test_offered_map_types_depend_on_a_configured_key(monkeypatch):
+    assert [entry["type"] for entry in google_tiles.offered_map_types()] == [
+        "roadmap",
+        "hybrid",
+        "satellite",
+        "terrain",
+    ]
+    monkeypatch.setattr(google_tiles, "GOOGLE_MAPS_API_KEY", "")
+    assert google_tiles.offered_map_types() == []
+    with pytest.raises(GoogleTilesError, match="not set"):
+        session_token("roadmap")
+
+
 def test_unknown_map_type_is_rejected():
     with pytest.raises(UnknownMapType, match="Unknown Google map type"):
         session_token("streetview")
 
 
-@patch("src.maps.google_tiles.GOOGLE_MAPS_API_KEY", "")
-def test_session_token_requires_a_configured_key():
-    with pytest.raises(GoogleTilesError, match="not set"):
-        session_token("roadmap")
-
-
-@patch("src.maps.google_tiles.GOOGLE_MAPS_API_KEY", "key-1")
-@patch("src.maps.google_tiles.requests.post")
-def test_malformed_session_payload_raises_a_google_tiles_error(mock_post):
-    mock_post.return_value = MagicMock(ok=True, json=MagicMock(return_value={"sessionToken": "x"}))
+def test_malformed_session_payload_raises_a_google_tiles_error(network):
+    network.replies = [httpx.Response(200, json={"sessionToken": "x"})]
     with pytest.raises(GoogleTilesError, match="unusable payload"):
         session_token("roadmap")
 
 
-@patch("src.maps.google_tiles.GOOGLE_MAPS_API_KEY", "key-1")
-@patch("src.maps.google_tiles.requests.get")
-@patch("src.maps.google_tiles.requests.post")
-def test_fetch_tile_returns_the_bytes_and_upstream_content_type(mock_post, mock_get):
-    mock_post.return_value = _session_response()
-    mock_get.return_value = _tile_response(200, b"JPG", content_type="image/jpeg")
+def test_a_tile_keeps_its_content_type_and_is_downloaded_once(network):
+    network.replies = [_session(), _tile(b"JPG", "image/jpeg")]
     assert fetch_tile("hybrid", 5, 1, 2) == (b"JPG", "image/jpeg")
-    assert mock_get.call_args.kwargs["params"] == {"session": "sess-1", "key": "key-1"}
+    assert fetch_tile("hybrid", 5, 1, 2) == (b"JPG", "image/jpeg")
+    _, download = network.requests
+    assert download.url.path == "/v1/2dtiles/5/1/2"
+    assert dict(download.url.params) == {"session": "sess-1", "key": "key-1"}
 
 
-@patch("src.maps.google_tiles.GOOGLE_MAPS_API_KEY", "key-1")
-@patch("src.maps.google_tiles.requests.get")
-@patch("src.maps.google_tiles.requests.post")
-def test_rejected_session_is_reminted_and_the_tile_retried(mock_post, mock_get):
-    mock_post.side_effect = [_session_response("stale"), _session_response("fresh")]
-    mock_get.side_effect = [_tile_response(401), _tile_response(200, b"PNG")]
-    assert fetch_tile("roadmap", 5, 1, 2)[0] == b"PNG"
-    assert mock_get.call_args_list[1].kwargs["params"]["session"] == "fresh"
-
-
-@patch("src.maps.google_tiles.GOOGLE_MAPS_API_KEY", "key-1")
-@patch("src.maps.google_tiles.requests.get")
-@patch("src.maps.google_tiles.requests.post")
-def test_fetch_tile_gives_up_after_one_remint(mock_post, mock_get):
-    mock_post.side_effect = [_session_response("stale"), _session_response("fresh")]
-    mock_get.return_value = _tile_response(403)
-    with pytest.raises(GoogleTilesError, match="403"):
-        fetch_tile("roadmap", 5, 1, 2)
-    assert mock_get.call_count == 2
-
-
-@patch("src.maps.google_tiles.GOOGLE_MAPS_API_KEY", "key-1")
-@patch("src.maps.google_tiles.requests.get")
-@patch("src.maps.google_tiles.requests.post")
-def test_non_auth_failure_is_not_retried(mock_post, mock_get):
-    mock_post.return_value = _session_response()
-    mock_get.return_value = _tile_response(500)
+def test_a_failed_tile_is_neither_retried_nor_cached(network):
+    network.replies = [_session(), httpx.Response(500), _tile(b"PNG")]
     with pytest.raises(GoogleTilesError, match="500"):
         fetch_tile("roadmap", 5, 1, 2)
-    assert mock_get.call_count == 1
+    assert len(network.requests) == 2
+    assert fetch_tile("roadmap", 5, 1, 2)[0] == b"PNG"
+
+
+def test_rejected_session_is_reminted_and_the_tile_retried(network):
+    network.replies = [_session("stale"), httpx.Response(401), _session("fresh"), _tile(b"PNG")]
+    assert fetch_tile("roadmap", 5, 1, 2)[0] == b"PNG"
+    assert network.requests[-1].url.params["session"] == "fresh"
+
+
+def test_fetch_tile_gives_up_after_one_remint(network):
+    network.replies = [_session("stale"), httpx.Response(403), _session("fresh"), httpx.Response(403)]
+    with pytest.raises(GoogleTilesError, match="403"):
+        fetch_tile("roadmap", 5, 1, 2)
+    assert len(network.requests) == 4

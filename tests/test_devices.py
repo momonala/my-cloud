@@ -1,12 +1,12 @@
-"""Tests for src/findmy/devices.py: when the poller may attempt an iCloud login."""
+"""Tests for src/devices.py: when the poller may attempt an iCloud login."""
 
 import os
 
 import pytest
 
-import src.findmy.devices as devices
-from src.core.errors import InteractiveAuthRequiredError
-from src.core.ram_files import RamMirror
+import src.devices as devices
+from src.errors import InteractiveAuthRequiredError
+from src.ram_files import RamMirror
 
 
 class _FakeICloud:
