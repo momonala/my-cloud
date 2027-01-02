@@ -38,7 +38,6 @@ dependencies = [
 # Port `mycloud serve` binds by default, and the one the Cloudflare tunnel points at.
 flask_port = 5016
 spyglass_host = "localhost:5013"  # where this service's own metrics/logs are shipped
-spyglass_dashboard_url = "https://spyglass.mnalavadi.org/dashboard/my-cloud"
 service_monitor_url = "http://localhost:5001"  # relays alerts to the Hub iPhone app
 
 [build-system]
@@ -49,7 +48,6 @@ build-backend = "hatchling.build"
 packages = ["src"]
 
 [project.scripts]
-config = "src.core.config:main"
 mycloud = "src.cli:main"
 
 [tool.ruff]

@@ -49,7 +49,7 @@ live fetch code is not covered.
 ## Configuration
 
 Non-secret settings are under `[tool.config]` in `pyproject.toml`: the port, the Spyglass host, and the service-monitor
-URL that alerts go through. `uv run config --all` prints them.
+URL that alerts go through.
 
 Secrets are in `.env`:
 
