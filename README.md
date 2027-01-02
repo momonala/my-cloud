@@ -55,10 +55,9 @@ Secrets are in `.env`:
 | `HOME_LATITUDE`, `HOME_LONGITUDE` | Required, the app won't start without them. Every distance is measured from here |
 | `ICLOUD_USERNAME`, `ICLOUD_PASSWORD` | Logging in to iCloud. Quote the password: an unquoted `#` starts a comment and cuts the value short |
 | `GOOGLE_MAPS_API_KEY` | The dashboard's map. Needs the Map Tiles API enabled. Without it the map is blank |
-| `API_WRITE_TOKEN` | Optional. Requires a matching `X-Api-Token` header on every write |
 
-Without `API_WRITE_TOKEN`, anyone who can reach the app can change icons and alerts. Neither the dashboard nor Hub sends
-the header, so setting it blocks their edits too. Reads, including locations and the home coordinates, are always open.
+The app has no login of its own: anyone who can reach it can read locations and change icons and alerts. It listens on
+`127.0.0.1`, and Cloudflare Access puts a login in front of the public address.
 
 `.icloud_session/` (git-ignored) caches the Apple logins and tracker keys, so later runs skip 2FA. See
 [Key caching](#key-caching).
@@ -281,7 +280,6 @@ my-cloud/
 │   ├── app.py              # Flask app
 │   ├── *_routes.py         # Pages, the Find My API and the map tiles
 │   ├── findmy_schemas.py   # What the API accepts and answers
-│   ├── auth.py             # Write token check
 │   ├── devices.py          # iCloud devices
 │   ├── airtags.py          # Trackers, with batch_reports.py for the requests
 │   ├── tracking.py         # The data model both share, and the command line's output

@@ -5,7 +5,6 @@ from datetime import datetime
 
 import pytest
 
-import src.auth as auth
 import src.findmy_routes as findmy_routes
 from src.config import HOME_LATITUDE
 from src.config import HOME_LONGITUDE
@@ -125,41 +124,6 @@ def test_put_icon_rejects_junk(client, seed, body):
 
     assert response.status_code == 400
     assert client.get("/api/findmy/locations/tag-1").get_json()["icon"] is None
-
-
-# --- write token ----------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("method", "path", "body", "ok_status"),
-    [
-        ("put", "/api/findmy/locations/tag-1/icon", {"emoji": "🚲"}, 200),
-        (
-            "post",
-            "/api/findmy/alerts",
-            {"device_id": "tag-1", "alert_type": "movement", "threshold_m": 100},
-            201,
-        ),
-        ("put", "/api/findmy/alerts/{alert_id}", {"alert_type": "movement", "threshold_m": 100}, 200),
-        ("delete", "/api/findmy/alerts/{alert_id}", None, 204),
-    ],
-)
-def test_writes_require_the_token_when_configured(client, seed, monkeypatch, method, path, body, ok_status):
-    seed(make_item("tag-1", make_location(52.5, 13.4)))
-    url = path.format(alert_id=_create_alert(client))
-    monkeypatch.setattr(auth, "API_WRITE_TOKEN", "s3cret")
-    send = getattr(client, method)
-
-    assert send(url, json=body).status_code == 401
-    assert send(url, json=body, headers={"X-Api-Token": "s3cret"}).status_code == ok_status
-
-
-def test_reads_are_open_even_when_a_write_token_is_configured(client, seed, monkeypatch):
-    seed(make_item("tag-1", make_location(52.5, 13.4)))
-    monkeypatch.setattr(auth, "API_WRITE_TOKEN", "s3cret")
-
-    assert client.get("/api/findmy/locations").status_code == 200
-    assert client.get("/api/findmy/alerts").status_code == 200
 
 
 # --- /alerts --------------------------------------------------------------

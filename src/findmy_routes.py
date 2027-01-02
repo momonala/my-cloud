@@ -9,7 +9,6 @@ from flask import jsonify
 from flask import request
 from flask.typing import ResponseReturnValue
 
-from src.auth import require_write_token
 from src.config import HOME_LATITUDE
 from src.config import HOME_LONGITUDE
 from src.db import db_connection
@@ -68,7 +67,6 @@ def get_location(device_id: str) -> ResponseReturnValue:
 
 @findmy.put("/locations/<path:device_id>/icon")
 def put_icon(device_id: str) -> ResponseReturnValue:
-    require_write_token()
     emoji = parse_body(IconChange).emoji
     with db_connection() as conn:
         if not set_device_icon(conn, device_id, emoji):
@@ -101,7 +99,6 @@ def get_alerts() -> ResponseReturnValue:
 
 @findmy.post("/alerts")
 def post_alert() -> ResponseReturnValue:
-    require_write_token()
     fields = parse_body(NewAlert)
     device_id = fields.device_id
     anchor_lat = anchor_lon = None
@@ -130,7 +127,6 @@ def post_alert() -> ResponseReturnValue:
 
 @findmy.put("/alerts/<int:alert_id>")
 def put_alert(alert_id: int) -> ResponseReturnValue:
-    require_write_token()
     fields = parse_body(AlertChange)
     with db_connection() as conn:
         existing = get_alert(conn, alert_id)
@@ -169,7 +165,6 @@ def _current_fix(location: sqlite3.Row | None) -> tuple[float, float]:
 
 @findmy.delete("/alerts/<int:alert_id>")
 def delete_alert(alert_id: int) -> ResponseReturnValue:
-    require_write_token()
     with db_connection() as conn:
         if not remove_alert(conn, alert_id):
             abort(404)
