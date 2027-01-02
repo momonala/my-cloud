@@ -300,8 +300,7 @@ my-cloud/
 │       ├── static/, templates/   # Shared by every page
 │       └── findmy/           # The Find My page, its API and its assets
 ├── migrations/               # Alembic migrations
-├── tests/
-└── install/                  # systemd unit and one-time Pi setup
+└── tests/
 ```
 
 ### Adding a page

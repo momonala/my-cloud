@@ -1,8 +1,7 @@
 """Non-secret configuration, read from `[tool.config]` in pyproject.toml.
 
 Exposed both as module constants (for the app) and as a tiny CLI (`uv run
-config --project-name`), which is how install/install.sh discovers the service
-name and port without duplicating them in shell. Secrets live in src/core/env.py.
+config --project-name`). Secrets live in src/core/env.py.
 """
 
 import tomllib

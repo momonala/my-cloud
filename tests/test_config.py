@@ -7,8 +7,7 @@ These tests verify that:
 
 The real `src.core.config.app` is exercised rather than a locally-assembled Typer
 app, because the flag form (`--project-name`) depends on that app's
-`ignore_unknown_options` context settings -- which is exactly what
-install/install.sh relies on.
+`ignore_unknown_options` context settings.
 """
 
 import pytest
@@ -27,7 +26,6 @@ def test_config_returns_single_value():
 
 
 def test_bare_key_form_also_works():
-    """install.sh uses the flag form; the underscore form is the documented alias."""
     assert runner.invoke(app, ["flask_port"]).stdout.strip() == "5016"
 
 

@@ -35,8 +35,7 @@ dependencies = [
 ]
 
 [tool.config]
-# Port `mycloud serve` binds by default, and the one install/install.sh points
-# the Cloudflare tunnel at.
+# Port `mycloud serve` binds by default, and the one the Cloudflare tunnel points at.
 flask_port = 5016
 spyglass_host = "localhost:5013"  # where this service's own metrics/logs are shipped
 spyglass_dashboard_url = "https://spyglass.mnalavadi.org/dashboard/my-cloud"
@@ -124,3 +123,16 @@ exclude-newer-package = { certifi = false }
 
 [tool.deploy]
 secrets = [".env", ".icloud_session/"]
+
+[tool.deploy.services.main]
+run = "mycloud serve"
+port = "flask_port"
+hostname = "my-cloud"
+
+[tool.deploy.services.main.systemd]
+# tmpfs for session files that libraries rewrite constantly; see src/core/ram_files.py.
+RuntimeDirectory = "my-cloud"
+RuntimeDirectoryMode = "0700"
+# Backstop for Anisette VMs piling up if the recycling in src/findmy/airtags.py fails.
+# See "Why RAM saw-tooths" in README.md.
+MemoryMax = "512M"
