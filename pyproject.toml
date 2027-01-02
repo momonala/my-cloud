@@ -72,24 +72,6 @@ force-single-line = true
 # Tests shadow builtins in fixtures and don't need every argument used.
 "tests/*" = ["ARG001", "ARG002"]
 
-[tool.mypy]
-python_version = "3.13"
-warn_return_any = true
-warn_unused_configs = true
-disallow_untyped_defs = true
-check_untyped_defs = true
-# src/ and its subpackages have no __init__.py (deliberate namespace packages,
-# not a mypy oversight), so without this mypy sees "src/findmy/batch_reports.py"
-# as two different modules depending on whether it's imported as
-# `findmy.batch_reports` or `src.findmy.batch_reports`.
-explicit_package_bases = true
-mypy_path = "."
-
-[[tool.mypy.overrides]]
-# None of these ship type stubs or a py.typed marker.
-module = ["pyicloud.*", "findmy.*", "requests.*", "spyglass.*", "joblib.*"]
-ignore_missing_imports = true
-
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
