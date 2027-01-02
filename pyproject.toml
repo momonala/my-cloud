@@ -93,8 +93,7 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
-# Coverage runs on every invocation (CI, test-and-lint.sh, and local
-# pytest runs) so all three stay in sync; capture stays on so a stray print can't
+# Coverage runs on every invocation (CI and local) so both stay in sync; capture stays on so a stray print can't
 # corrupt output. Codecov upload in CI needs the xml report specifically.
 addopts = "-q --cov=src --cov-report=term-missing --cov-report=xml"
 

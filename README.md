@@ -43,8 +43,7 @@ uv run mycloud airtags --json | jq '.[] | select(.distance_m > 100)'
 
 Rows are green when seen within the hour, yellow when older and dim when there is no location.
 
-`./test-and-lint.sh` runs pytest, `ruff format --check` and `ruff check`, as does CI. The tests never call Apple, so the
-live fetch code is not covered.
+Run the tests with `uv run --with pytest --with pytest-cov pytest`. They never call Apple, so the live fetch code is not covered.
 
 ## Configuration
 
